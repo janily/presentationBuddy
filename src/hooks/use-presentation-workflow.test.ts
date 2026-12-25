@@ -15,11 +15,10 @@ const outline = {
 };
 
 function inspectWorkflow() {
-  let result: ReturnType<typeof usePresentationWorkflow> | undefined;
-  function Probe() { result = usePresentationWorkflow(); return null; }
+  const capture = vi.fn<(workflow: ReturnType<typeof usePresentationWorkflow>) => void>();
+  function Probe() { capture(usePresentationWorkflow()); return null; }
   renderToString(createElement(Probe));
-  if (!result) throw new Error("Hook did not render");
-  return result;
+  return capture.mock.calls[0][0];
 }
 
 function setWorkflow(suggestedOutline: unknown, workflowStatus = "suspended") {

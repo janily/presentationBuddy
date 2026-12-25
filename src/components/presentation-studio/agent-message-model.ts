@@ -1,3 +1,4 @@
+import { MAX_HISTORY_MESSAGES } from "@/src/types/agent-chat";
 import type { MaterialAttachment } from "@/src/types/materials";
 import type { StudioErrorSource } from "./use-studio-phase";
 import type { AgentQuickActionDefinition } from "./agent-quick-actions";
@@ -39,4 +40,15 @@ export function appendCompletionMessage(
       regenerationReason: input.regenerationReason,
     },
   ];
+}
+
+export function recentTextHistory(messages: AgentMessage[]) {
+  const history: { role: "assistant" | "user"; content: string }[] = [];
+  for (let i = messages.length - 1; i >= 0 && history.length < MAX_HISTORY_MESSAGES; i--) {
+    const message = messages[i];
+    if (message.role === "system" || message.isStreaming || !message.content.trim()) continue;
+    if (message.streamState === "error" || message.streamState === "cancelled") continue;
+    history.push({ role: message.role, content: message.content });
+  }
+  return history.reverse();
 }

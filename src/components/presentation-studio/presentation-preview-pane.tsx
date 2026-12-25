@@ -2,6 +2,8 @@
 
 import { CheckCircle2, Circle, FileCode2, LayoutTemplate, Loader2, RefreshCcw, Sparkles } from "lucide-react";
 import Image from "next/image";
+import { StyleGallery } from "./style-gallery";
+import { OutlineEditor, type ReviewControls } from "./outline-editor";
 import HtmlPreview from "./html-preview";
 import type { HtmlGenerationStepData, OutlineStepData } from "@/src/types/presentation-workflow";
 import type { SlideOutlineItem } from "./presentation-outline-utils";
@@ -25,9 +27,17 @@ interface PresentationPreviewPaneProps {
   remainingStyleCount?: number;
   onSelectStyle?: (style: FrontendSlidesStyleSpec) => void;
   onMoreStyles?: () => void;
+  onPickExample: (style: FrontendSlidesStyleSpec | null) => void;
+  onConfirmStyle: () => void;
+  busy: boolean;
+  revising: boolean;
+  review?: ReviewControls;
 }
 
-function StyleDiscovery({ previews, selectedStyleId, isLoading, batch, remaining, onSelect, onMore }: {
+function StyleDiscovery({ previews, selectedStyleId, isLoading, batch, remaining, onSelect, onMore, confirm, revising, busy }: {
+  confirm: () => void;
+  revising: boolean;
+  busy: boolean;
   previews: FrontendSlidesStylePreview[];
   selectedStyleId?: string;
   isLoading: boolean;
@@ -37,32 +47,36 @@ function StyleDiscovery({ previews, selectedStyleId, isLoading, batch, remaining
   onMore?: () => void;
 }) {
   return (
-    <div className="h-full min-h-[620px] overflow-auto bg-[#f5f2ec] p-6">
+    <div className="min-h-full bg-bg-primary p-4 sm:p-6">
       <div className="mx-auto max-w-7xl">
         <div className="mb-5">
-          <p className="text-xs font-semibold uppercase tracking-[0.22em] text-[var(--accent-terracotta)]">Frontend Slides · Style Discovery</p>
           <h2 className="mt-2 text-3xl font-semibold text-[var(--text-primary)]">选择演示文稿的视觉风格</h2>
-          <p className="mt-2 text-[var(--text-secondary)]">下方是字体、配色与布局的风格样例。生成时会使用你的主题和已确认内容。</p>
+          <p className="mt-2 text-[var(--text-secondary)]">选择封面示例后，整份文稿会沿用它的字体、配色与布局。</p>
           <p className="mt-2 text-sm text-[var(--text-muted)]">第 {batch} 批{remaining > 0 ? ` · 还有 ${remaining} 种可看` : " · 已展示全部可用方向"}</p>
         </div>
         {isLoading ? (
           <div className="flex min-h-96 items-center justify-center rounded-3xl border border-[var(--border-light)] bg-white">
             <Loader2 className="h-7 w-7 animate-spin text-[var(--accent-terracotta)]" />
-            <span className="ml-3 text-[var(--text-secondary)]">正在应用 frontend-slides 设计系统…</span>
+            <span className="ml-3 text-[var(--text-secondary)]">正在载入风格…</span>
           </div>
         ) : (
           <div className="grid gap-5 xl:grid-cols-3">
             {previews.map(({ style, previewImage }) => {
               const selected = selectedStyleId === style.id;
               return (
-                <button key={style.id} type="button" aria-pressed={selected} onClick={() => onSelect?.(style)} className={`overflow-hidden rounded-2xl border-2 bg-white text-left shadow-sm transition hover:-translate-y-1 hover:shadow-xl ${selected ? "border-[var(--accent-terracotta)] ring-4 ring-[var(--accent-terracotta)]/10" : "border-transparent"}`}>
+                <button key={style.id} type="button" aria-pressed={selected} onClick={() => onSelect?.(style)} className={`flex flex-col overflow-hidden rounded-2xl border-2 bg-white text-left shadow-sm transition hover:-translate-y-1 hover:shadow-xl ${selected ? "border-[var(--accent-terracotta)] ring-4 ring-[var(--accent-terracotta)]/10" : "border-transparent"}`}>
                   <div className="aspect-video w-full overflow-hidden bg-black">
                     <Image src={previewImage} alt={`${style.name} 风格预览`} width={960} height={540} unoptimized className="h-full w-full object-cover" />
                   </div>
                   <div className="p-4">
                     <div className="flex items-center justify-between gap-3"><h3 className="font-semibold text-[var(--text-primary)]">{style.name}</h3>{selected ? <CheckCircle2 className="h-5 w-5 text-[var(--accent-terracotta)]" /> : null}</div>
                     <p className="mt-1 text-sm text-[var(--text-secondary)]">{style.vibe}</p>
-                    <p className="mt-2 line-clamp-2 text-xs text-[var(--text-muted)]">{style.typography.display} · {style.signatureElements.slice(0, 2).join(" · ")}</p>
+                    <div className="mt-3 flex items-center gap-2 text-xs text-text-secondary">
+                      <span className="flex gap-1" aria-hidden="true">{Object.values(style.palette).map((color, i) => (
+                        <span key={i} className="size-4 rounded-full border border-black/10" style={{ backgroundColor: color }} />
+                      ))}</span>
+                      {style.typography.display}
+                    </div>
                   </div>
                 </button>
               );
@@ -70,10 +84,13 @@ function StyleDiscovery({ previews, selectedStyleId, isLoading, batch, remaining
           </div>
         )}
         {!isLoading ? (
-          <div className="mt-6 flex justify-center">
-            <button type="button" onClick={onMore} disabled={remaining === 0} className="inline-flex h-10 items-center gap-2 rounded-lg border border-[var(--border-light)] bg-white px-4 text-sm font-medium text-[var(--text-secondary)] transition hover:border-[var(--accent-terracotta)] hover:text-[var(--accent-terracotta)] disabled:cursor-not-allowed disabled:opacity-45">
+          <div className="sticky bottom-0 mt-6 flex flex-wrap justify-center gap-3 bg-bg-primary py-3">
+            <button type="button" onClick={onMore} disabled={busy || remaining === 0} className="inline-flex h-10 items-center gap-2 rounded-lg border border-[var(--border-light)] bg-white px-4 text-sm font-medium text-[var(--text-secondary)] transition hover:border-[var(--accent-terracotta)] hover:text-[var(--accent-terracotta)] disabled:cursor-not-allowed disabled:opacity-45">
               <RefreshCcw className="h-4 w-4" />
               {remaining > 0 ? "换一批" : "已展示全部风格"}
+            </button>
+            <button type="button" onClick={confirm} disabled={busy || !selectedStyleId} className="rounded-lg bg-accent-terracotta px-5 py-2 text-sm font-semibold text-white disabled:opacity-50">
+              {revising ? "应用到当前文稿" : "生成大纲"}
             </button>
           </div>
         ) : null}
@@ -88,20 +105,6 @@ const generationSteps = [
   { id: "styles", text: "正在应用演示样式…", icon: Sparkles },
   { id: "bundle", text: "正在准备预览文档…", icon: FileCode2 },
 ] as const;
-
-function EmptyPreview() {
-  return (
-    <div className="flex h-full min-h-[620px] items-center justify-center p-8 text-center">
-      <div className="max-w-md">
-        <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-2xl bg-[var(--accent-terracotta)]/10 text-[var(--accent-terracotta)]">
-          <Sparkles className="h-8 w-8" />
-        </div>
-        <h2 className="text-3xl font-semibold text-[var(--text-primary)]" style={{ fontFamily: "var(--font-fraunces), Georgia, serif" }}>你的演示文稿将在这里实时预览</h2>
-        <p className="mt-4 text-[var(--text-secondary)]">在右侧告诉我你的想法，大纲和成片都会在这里出现。</p>
-      </div>
-    </div>
-  );
-}
 
 function WorkflowStepList({ steps }: { steps: Array<{ id: string; label: string; status: "pending" | "active" | "completed"; detail?: string }> }) {
   return (
@@ -175,11 +178,11 @@ function OutlineProgress({ outlineGeneration }: { outlineGeneration?: OutlineSte
 
 function OutlinePreview({ outline, isLoading, outlineGeneration }: { outline: SlideOutlineItem[]; isLoading: boolean; outlineGeneration?: OutlineStepData }) {
   return (
-    <div className="h-full min-h-[calc(100vh-112px)] overflow-auto bg-[linear-gradient(135deg,#faf7f1_0%,#fff_60%,#f7efe5_100%)] p-6">
+    <div className="min-h-full bg-[linear-gradient(135deg,#faf7f1_0%,#fff_60%,#f7efe5_100%)] p-6">
       <div className="mx-auto max-w-5xl space-y-4 pb-8">
         <div className="rounded-3xl border border-[var(--border-light)] bg-white/85 p-6 shadow-sm backdrop-blur">
           <h2 className="text-2xl font-semibold text-[var(--text-primary)]" style={{ fontFamily: "var(--font-fraunces), Georgia, serif" }}>
-            {isLoading ? "正在起草大纲…" : `请确认大纲（${outline.length} 页）——在右侧点击生成，或直接说修改意见`}
+            {isLoading ? "正在起草大纲…" : `大纲预览（${outline.length} 页）`}
           </h2>
         </div>
         {isLoading && outline.length === 0 ? <OutlineProgress outlineGeneration={outlineGeneration} /> : null}
@@ -219,7 +222,7 @@ function GenerationProgress({ htmlGeneration }: { htmlGeneration?: HtmlGeneratio
   const generatorLabel = htmlGeneration?.generator === "frontend-slides" ? "frontend-slides" : null;
 
   return (
-    <div className="flex h-full min-h-[620px] items-center justify-center bg-[linear-gradient(135deg,#faf7f1_0%,#fff_56%,#f7efe5_100%)] p-8">
+    <div className="flex min-h-full items-center justify-center bg-[linear-gradient(135deg,#faf7f1_0%,#fff_56%,#f7efe5_100%)] p-8">
       <div className="w-full max-w-xl rounded-3xl border border-[var(--border-light)] bg-[var(--bg-card)]/95 p-8 shadow-lg backdrop-blur">
         <div className="mb-5 flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--accent-terracotta)]/10 text-[var(--accent-terracotta)]">
           <ActiveIcon className="h-7 w-7 animate-pulse" />
@@ -231,7 +234,7 @@ function GenerationProgress({ htmlGeneration }: { htmlGeneration?: HtmlGeneratio
           <p className="mt-3 text-[var(--text-secondary)]">{htmlGeneration?.message ?? generationSteps[activeIndex]?.text}</p>
           {generatorLabel ? (
             <div className="mt-4 rounded-2xl border border-[var(--border-light)] bg-white/70 px-4 py-3 text-sm text-[var(--text-secondary)]">
-              <span className="font-semibold text-[var(--text-primary)]">Generator:</span> {generatorLabel}
+              <span className="font-semibold text-[var(--text-primary)]">生成器</span> {generatorLabel}
               {htmlGeneration?.regenerationReason ? (
                 <p className="mt-1 text-[var(--text-muted)]">首次生成未通过完整性检查，已使用 frontend-slides 重新生成。</p>
               ) : null}
@@ -252,12 +255,12 @@ function GenerationProgress({ htmlGeneration }: { htmlGeneration?: HtmlGeneratio
   );
 }
 
-export default function PresentationPreviewPane({ step, currentStep, html, generatedHtml, outline, outlineGeneration, htmlGeneration, preservePreviewDuringGeneration = false, stylePreviews = [], selectedStyleId, isDiscoveringStyles = false, styleBatch = 1, remainingStyleCount = 0, onSelectStyle, onMoreStyles }: PresentationPreviewPaneProps) {
+export default function PresentationPreviewPane({ step, currentStep, html, generatedHtml, outline, outlineGeneration, htmlGeneration, preservePreviewDuringGeneration = false, stylePreviews = [], selectedStyleId, isDiscoveringStyles = false, styleBatch = 1, remainingStyleCount = 0, onSelectStyle, onMoreStyles, onPickExample, onConfirmStyle, busy, revising, review }: PresentationPreviewPaneProps) {
   const activeStep = currentStep ?? step ?? "brief";
   const activeHtml = generatedHtml ?? html ?? "";
 
   if (isDiscoveringStyles || stylePreviews.length > 0) {
-    return <StyleDiscovery previews={stylePreviews} selectedStyleId={selectedStyleId} isLoading={isDiscoveringStyles} batch={styleBatch} remaining={remainingStyleCount} onSelect={onSelectStyle} onMore={onMoreStyles} />;
+    return <StyleDiscovery previews={stylePreviews} selectedStyleId={selectedStyleId} isLoading={isDiscoveringStyles} batch={styleBatch} remaining={remainingStyleCount} onSelect={onSelectStyle} onMore={onMoreStyles} confirm={onConfirmStyle} busy={busy} revising={revising} />;
   }
 
   if (activeStep === "preview" && activeHtml) {
@@ -267,7 +270,7 @@ export default function PresentationPreviewPane({ step, currentStep, html, gener
   if (activeStep === "generating") {
     if (preservePreviewDuringGeneration && activeHtml) {
       return (
-        <div className="relative h-full min-h-[620px] overflow-hidden">
+        <div className="relative h-full min-h-0 overflow-hidden">
           <HtmlPreview html={activeHtml} />
           <div className="absolute left-1/2 top-4 flex max-w-[calc(100%-2rem)] -translate-x-1/2 items-center gap-3 rounded-lg border border-[var(--border-light)] bg-white/95 px-4 py-3 shadow-lg backdrop-blur">
             <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--accent-terracotta)]" />
@@ -283,9 +286,13 @@ export default function PresentationPreviewPane({ step, currentStep, html, gener
     return <GenerationProgress htmlGeneration={htmlGeneration} />;
   }
 
-  if (activeStep === "outlining" || activeStep === "review") {
+  if (activeStep === "review" && review) {
+    return <OutlineEditor controls={review} slides={outline} />;
+  }
+
+  if (activeStep === "outlining" || (activeStep === "review" && outline.length)) {
     return <OutlinePreview outline={outline} isLoading={activeStep === "outlining"} outlineGeneration={outlineGeneration} />;
   }
 
-  return <EmptyPreview />;
+  return <StyleGallery selected={selectedStyleId} onPick={onPickExample} disabled={busy} />;
 }

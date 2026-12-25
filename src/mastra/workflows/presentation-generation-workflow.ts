@@ -3,6 +3,7 @@ import { usesJsonPromptInjection } from "../../utils/model-provider";
 import { createStep, createWorkflow } from "@mastra/core";
 import z from "zod";
 import {
+  FrontendSlidesValidationError,
   assertFrontendSlidesDocument,
   extractHtmlFromAgentResult,
   stripHtmlCodeFence,
@@ -21,6 +22,7 @@ import {
   getAgentProposal,
   markProposalConsumed,
 } from "@/src/services/agent-proposals/proposal-store";
+import { MIN_PRESENTATION_SLIDE_COUNT } from "@/src/utils/structure-revision-page-count";
 import { mapOutlineToFrontendSlides } from "@/src/utils/outline-to-slides-mapper";
 import { presentationInputSchema, presentationOutlineSchema } from "./presentation-generation-schemas";
 import { validateOutlineRevisionResult } from "./outline-revision-validation";
@@ -90,7 +92,7 @@ type HtmlGenerationProgressStep = {
 const isProduction = process.env.NODE_ENV === "production";
 const TIMEOUT_MULTIPLIER = isProduction ? 1.5 : 1;
 const OUTLINE_GENERATION_TIMEOUT_MS = Math.floor(300_000 * TIMEOUT_MULTIPLIER);
-const HTML_GENERATION_TIMEOUT_MS = Math.floor(480_000 * TIMEOUT_MULTIPLIER);
+const OUTLINE_PREVIEW_INTERVAL_MS = 400;
 const HTML_STREAM_IDLE_TIMEOUT_MS = Math.floor(240_000 * TIMEOUT_MULTIPLIER);
 const OUTLINE_STREAM_IDLE_TIMEOUT_MS = Math.floor(180_000 * TIMEOUT_MULTIPLIER);
 const OUTLINE_FIRST_UPDATE_TIMEOUT_MS = Math.floor(60_000 * TIMEOUT_MULTIPLIER);
@@ -110,7 +112,6 @@ function logTimeoutConfiguration() {
     environment: isProduction ? "production" : "development",
     multiplier: TIMEOUT_MULTIPLIER,
     outlineGenerationTimeoutMs: OUTLINE_GENERATION_TIMEOUT_MS,
-    htmlGenerationTimeoutMs: HTML_GENERATION_TIMEOUT_MS,
     frontendSlidesTimeoutMs: FRONTEND_SLIDES_TIMEOUT_MS,
     htmlMaxOutputTokens: HTML_MAX_OUTPUT_TOKENS,
     outlineFirstUpdateTimeoutMs: OUTLINE_FIRST_UPDATE_TIMEOUT_MS,
@@ -123,7 +124,9 @@ export async function withPresentationTimeout<T>(
   operation: PromiseLike<T>,
   ms: number,
   message: string,
+  signal?: AbortSignal,
 ) {
+  let onAbort: (() => void) | undefined;
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
   try {
@@ -131,13 +134,48 @@ export async function withPresentationTimeout<T>(
       operation,
       new Promise<never>((_, reject) => {
         timeoutId = setTimeout(() => reject(new Error(message)), ms);
+        if (signal) {
+          onAbort = () => reject(signal.reason);
+          if (signal.aborted) onAbort();
+          else signal.addEventListener("abort", onAbort, { once: true });
+        }
       }),
     ]);
   } finally {
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
     if (timeoutId) {
       clearTimeout(timeoutId);
     }
   }
+}
+
+// A stalled provider must stop consuming resources before a retry begins.
+// Apply the same deadline to setup, each read and final aggregation.
+function modelAttempt(parent: AbortSignal | undefined, totalMs: number) {
+  const controller = new AbortController();
+  const signal = parent ? AbortSignal.any([parent, controller.signal]) : controller.signal;
+  const deadline = Date.now() + totalMs;
+  return {
+    signal,
+    abort: () => controller.abort(),
+    async wait<T>(operation: PromiseLike<T>, idleMs = totalMs) {
+      const remaining = deadline - Date.now();
+      try {
+        const result = await withPresentationTimeout(
+          operation,
+          Math.min(idleMs, remaining),
+          remaining <= idleMs ? "Model generation timed out" : "Model stream stalled",
+          signal,
+        );
+        signal.throwIfAborted();
+        if (Date.now() >= deadline) throw new Error("Model generation timed out");
+        return result;
+      } catch (error) {
+        controller.abort();
+        throw error;
+      }
+    },
+  };
 }
 
 function getTextDelta(chunk: unknown) {
@@ -162,20 +200,20 @@ function getTextDelta(chunk: unknown) {
 }
 
 const baseHtmlProgressSteps: HtmlGenerationProgressStep[] = [
-  { id: "prepare", label: "Preparing selected slides", status: "pending" },
-  { id: "load-skill", label: "Loading design instructions", status: "pending" },
-  { id: "compose", label: "Designing and writing HTML", status: "pending" },
-  { id: "validate", label: "Checking slide completeness", status: "pending" },
-  { id: "regenerate", label: "Regenerating with frontend-slides", status: "pending" },
-  { id: "save", label: "Saving preview document", status: "pending" },
+  { id: "prepare", label: "整理已确认的页面", status: "pending" },
+  { id: "load-skill", label: "读取设计要求", status: "pending" },
+  { id: "compose", label: "设计并编写演示文稿", status: "pending" },
+  { id: "regenerate", label: "重新生成演示文稿", status: "pending" },
+  { id: "validate", label: "检查页面完整性", status: "pending" },
+  { id: "save", label: "保存预览文件", status: "pending" },
 ];
 
 const baseOutlineProgressSteps: OutlineProgressStep[] = [
-  { id: "prepare", label: "Reading your request", status: "pending" },
-  { id: "analyze", label: "Identifying audience and goals", status: "pending" },
-  { id: "structure", label: "Planning the deck structure", status: "pending" },
-  { id: "detail", label: "Writing slide-level details", status: "pending" },
-  { id: "review", label: "Preparing outline for review", status: "pending" },
+  { id: "prepare", label: "阅读你的需求", status: "pending" },
+  { id: "analyze", label: "识别受众与目标", status: "pending" },
+  { id: "structure", label: "规划文稿结构", status: "pending" },
+  { id: "detail", label: "撰写每页内容", status: "pending" },
+  { id: "review", label: "整理大纲供确认", status: "pending" },
 ];
 
 function updateOutlineProgressSteps(
@@ -239,16 +277,6 @@ function updateHtmlProgressSteps(
   });
 }
 
-async function getCompletedStreamText(stream: { text?: Promise<string> }) {
-  if (!stream.text) return "";
-
-  return withPresentationTimeout(
-    stream.text,
-    HTML_STREAM_IDLE_TIMEOUT_MS,
-    `HTML generation stream closed but text aggregation did not finish within ${Math.round(HTML_STREAM_IDLE_TIMEOUT_MS / 1000)} seconds`,
-  );
-}
-
 const PRESENTATION_HTML_CANCELLED_MESSAGE = "Presentation HTML generation was cancelled by the client";
 
 function throwIfPresentationHtmlGenerationCancelled(abortSignal?: AbortSignal) {
@@ -258,12 +286,13 @@ function throwIfPresentationHtmlGenerationCancelled(abortSignal?: AbortSignal) {
 }
 
 function waitForPresentationHtmlOperation<T>(operation: Promise<T>, abortSignal?: AbortSignal) {
-  throwIfPresentationHtmlGenerationCancelled(abortSignal);
   if (!abortSignal) return operation;
 
   return new Promise<T>((resolve, reject) => {
     const handleAbort = () => reject(new Error(PRESENTATION_HTML_CANCELLED_MESSAGE));
-    abortSignal.addEventListener("abort", handleAbort, { once: true });
+    // Attach the rejection handler even if the attempt aborted synchronously.
+    if (abortSignal.aborted) handleAbort();
+    else abortSignal.addEventListener("abort", handleAbort, { once: true });
     operation.then(resolve, reject).finally(() => {
       abortSignal.removeEventListener("abort", handleAbort);
     });
@@ -304,8 +333,8 @@ function assertOutlineHasSlides(
     throw new Error("Outline generation returned no slides");
   }
 
-  if (expectedSlideCount && outline.slides.length < Math.min(expectedSlideCount, 3)) {
-    throw new Error(`Outline generation returned only ${outline.slides.length} slide(s), expected about ${expectedSlideCount}`);
+  if (expectedSlideCount && outline.slides.length !== expectedSlideCount) {
+    throw new Error(`Outline generation returned ${outline.slides.length} slide(s), expected exactly ${expectedSlideCount}`);
   }
 }
 
@@ -349,18 +378,18 @@ ${JSON.stringify({
     }, null, 2)}`;
   }
 
-  return `Create a reviewable presentation outline for this request:
-${JSON.stringify(inputData, null, 2)}`;
+  // Never send internal artifact, execution or proposal identifiers to the model.
+  const { topic, audience, pageCount, style, requirements, purpose, density, contentReadiness, styleSpec, sourceContext } = inputData;
+  return `Create a reviewable presentation outline for this request.${pageCount ? ` Return exactly ${pageCount} slides.` : ""}
+${JSON.stringify({ topic, audience, pageCount, style, requirements, purpose, density, contentReadiness, styleSpec, sourceContext })}`;
 }
 
 function buildOutlineJsonFallbackPrompt(
   inputData: z.infer<typeof presentationInputSchema>,
-  previousFailure: string,
 ) {
   return `${buildOutlinePrompt(inputData)}
 
-The previous attempt was rejected for this reason: ${previousFailure}
-Correct that issue in this replacement result.
+The previous attempt failed. Return a complete outline with the requested number of slides in order.
 
 Return strict JSON only. Do not wrap it in Markdown.
 The JSON shape must be:
@@ -402,8 +431,12 @@ export const presentationOutlineSuggestionStep = createStep({
     const { approvedOutline } = resumeData ?? {};
 
     if (approvedOutline) {
+      // Legacy short outlines can be resumed, although new briefs only
+      // accept a pageCount of three or more.
+      const count = approvedOutline.slides.length;
       return {
         ...inputData,
+        pageCount: count >= MIN_PRESENTATION_SLIDE_COUNT ? count : undefined,
         outline: approvedOutline,
       };
     }
@@ -419,6 +452,7 @@ export const presentationOutlineSuggestionStep = createStep({
 
       safeWrite(writer, {
         type: "data-presentationOutline",
+        id: "outline-progress",
         data: {
           ...rest,
           lastUpdatedAt: Date.now(),
@@ -430,19 +464,20 @@ export const presentationOutlineSuggestionStep = createStep({
     writeOutlineProgress({
       status: "loading",
       activeStepId: "prepare",
-      message: "Reading your request and preparing the outline workflow...",
+      message: "正在阅读需求，准备起草大纲…",
       progress: 10,
     });
 
     const outlineAgent = mastra.getAgent("presentationOutlineSuggestionAgent");
     console.log("Presentation outline generation: starting", {
       timestamp: new Date().toISOString(),
-      topic: inputData.topic,
       pageCount: inputData.pageCount,
       timeoutMs: OUTLINE_GENERATION_TIMEOUT_MS,
     });
 
+    abortSignal?.throwIfAborted();
     const outlineStartedAt = Date.now();
+    const attempt = modelAttempt(abortSignal, OUTLINE_GENERATION_TIMEOUT_MS);
     let outline: z.infer<typeof presentationOutlineSchema>;
     let outlineHeartbeat: ReturnType<typeof setInterval> | undefined;
 
@@ -455,10 +490,10 @@ export const presentationOutlineSuggestionStep = createStep({
           status: "loading",
           activeStepId: stage,
           message: stage === "analyze"
-            ? "Analyzing the audience, goals, and requested style..."
+            ? "正在分析受众、目标和风格要求…"
             : stage === "structure"
-              ? "Planning the deck structure and narrative flow..."
-              : "Writing slide titles, key points, and design notes...",
+              ? "正在规划结构与叙述顺序…"
+              : "正在撰写每页标题、要点和版式建议…",
           progress: Math.min(72, 18 + tick * 8),
         });
       }, 12_000);
@@ -475,118 +510,103 @@ export const presentationOutlineSuggestionStep = createStep({
       writeOutlineProgress({
         status: "loading",
         activeStepId: "analyze",
-        message: "Analyzing the audience, goals, and requested style...",
+        message: "正在分析受众、目标和风格要求…",
         progress: 18,
       });
       startOutlineHeartbeat();
 
-      const stream = await outlineAgent.stream(
-        [
-          {
-            role: "user",
-            content: buildOutlinePrompt(inputData),
-          },
-        ],
+      const stream = await attempt.wait(outlineAgent.stream(
+        [{ role: "user", content: buildOutlinePrompt(inputData) }],
         {
           structuredOutput: {
             schema: presentationOutlineSchema,
             jsonPromptInjection: usesJsonPromptInjection(process.env.PRESENTATION_OUTLINE_PROVIDER),
           },
-          abortSignal,
+          abortSignal: attempt.signal,
         },
-      );
+      ), OUTLINE_FIRST_UPDATE_TIMEOUT_MS);
 
-      let lastOutlineSnapshot = "";
+      let lastPreviewAt = 0;
+      let lastSlideCount = -1;
       const outlineIterator = stream.objectStream[Symbol.asyncIterator]();
 
       while (true) {
-        if (Date.now() - outlineStartedAt > OUTLINE_GENERATION_TIMEOUT_MS) {
-          throw new Error(`Outline generation timed out after ${Math.round(OUTLINE_GENERATION_TIMEOUT_MS / 1000)} seconds`);
-        }
-
-        const result = await withPresentationTimeout(
+        const result = await attempt.wait(
           outlineIterator.next(),
-          lastOutlineSnapshot ? OUTLINE_STREAM_IDLE_TIMEOUT_MS : OUTLINE_FIRST_UPDATE_TIMEOUT_MS,
-          lastOutlineSnapshot
-            ? `Outline generation did not produce an update for ${Math.round(OUTLINE_STREAM_IDLE_TIMEOUT_MS / 1000)} seconds`
-            : `Outline generation did not produce its first update for ${Math.round(OUTLINE_FIRST_UPDATE_TIMEOUT_MS / 1000)} seconds`,
+          lastSlideCount < 0 ? OUTLINE_FIRST_UPDATE_TIMEOUT_MS : OUTLINE_STREAM_IDLE_TIMEOUT_MS,
         );
-
         if (result.done) break;
 
+        // The SDK emits cumulative snapshots, potentially one per token. Send
+        // new slides immediately but coalesce edits within each slide. The
+        // validated final object is always sent separately after this loop.
         const chunk = result.value;
-        const outlineSnapshot = JSON.stringify(chunk);
-        if (outlineSnapshot === lastOutlineSnapshot) continue;
-        lastOutlineSnapshot = outlineSnapshot;
-        const partialSlideCount = Array.isArray((chunk as Partial<z.infer<typeof presentationOutlineSchema>>).slides)
-          ? (chunk as Partial<z.infer<typeof presentationOutlineSchema>>).slides?.length ?? 0
-          : 0;
+        const slides = (chunk as PresentationOutlineStepData["outline"])?.slides;
+        const partialSlideCount = Array.isArray(slides) ? slides.length : 0;
+        const now = Date.now();
+        if (partialSlideCount === lastSlideCount && now - lastPreviewAt < OUTLINE_PREVIEW_INTERVAL_MS) continue;
+        if (lastSlideCount < 0) stopOutlineHeartbeat();
+        lastSlideCount = partialSlideCount;
+        lastPreviewAt = now;
 
         writeOutlineProgress({
           status: "streaming",
           activeStepId: partialSlideCount > 0 ? "detail" : "structure",
           message: partialSlideCount > 0
-            ? `Drafting slide details (${partialSlideCount} slide${partialSlideCount === 1 ? "" : "s"} ready)...`
-            : "Planning the deck structure and narrative flow...",
+            ? `正在起草第 ${partialSlideCount} 页…`
+            : "正在规划结构与叙述顺序…",
           progress: Math.min(82, 34 + partialSlideCount * 6),
           outline: chunk,
         });
       }
 
-      outline = await withPresentationTimeout(
-        stream.object,
-        OUTLINE_STREAM_IDLE_TIMEOUT_MS,
-        `Outline generation did not finish after the stream closed within ${Math.round(OUTLINE_STREAM_IDLE_TIMEOUT_MS / 1000)} seconds`,
-      );
+      outline = presentationOutlineSchema.parse(await attempt.wait(stream.object, OUTLINE_STREAM_IDLE_TIMEOUT_MS));
       validateGeneratedOutline(outline, inputData);
-    } catch (error) {
+    } catch {
       stopOutlineHeartbeat();
-      const initialFailure = error instanceof Error ? error.message : String(error);
-      console.warn("Presentation outline stream or validation failed; retrying with non-stream structured generation:", {
-        message: initialFailure,
-      });
+      attempt.abort();
+      abortSignal?.throwIfAborted();
+      // Provider errors can include request bodies or credentials.
+      console.warn("Presentation outline stream or validation failed, retrying with structured generation");
 
       writeOutlineProgress({
         status: "loading",
         activeStepId: "structure",
-        message: "Retrying outline generation with a stricter JSON prompt...",
+        message: "上次未生成完整大纲，正在重试…",
         progress: 42,
         outline: {
           title: inputData.topic,
-          narrativeGoal: "Retrying outline generation with a stricter JSON prompt.",
+          narrativeGoal: "正在重新起草大纲。",
           slides: [],
         },
       });
 
       try {
-        const fallbackResult = await outlineAgent.generate(
-          [
-            {
-              role: "user",
-              content: buildOutlineJsonFallbackPrompt(inputData, initialFailure),
-            },
-          ],
+        const fallback = modelAttempt(abortSignal, OUTLINE_GENERATION_TIMEOUT_MS);
+        const fallbackResult = await fallback.wait(outlineAgent.generate(
+          [{ role: "user", content: buildOutlineJsonFallbackPrompt(inputData) }],
           {
             structuredOutput: { schema: presentationOutlineSchema, jsonPromptInjection: true },
-            abortSignal,
+            abortSignal: fallback.signal,
           },
-        );
+        ));
         outline = presentationOutlineSchema.parse(fallbackResult.object);
         validateGeneratedOutline(outline, inputData);
-      } catch (fallbackError) {
-        const fallbackFailure = fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
+      } catch {
+        abortSignal?.throwIfAborted();
         writeOutlineProgress({
           status: "failed",
           activeStepId: "review",
-          message: `Outline generation failed after retry: ${fallbackFailure}`,
+          message: "仍未能生成完整大纲，请重试或调整页数。",
           progress: 100,
         });
-        throw new Error(`Outline generation failed after retry: ${fallbackFailure}`, { cause: fallbackError });
+        throw new Error("Outline generation failed after retry");
       }
     } finally {
       stopOutlineHeartbeat();
     }
 
+    abortSignal?.throwIfAborted();
     console.log("Presentation outline generation: completed", {
       timestamp: new Date().toISOString(),
       durationMs: Date.now() - outlineStartedAt,
@@ -597,7 +617,7 @@ export const presentationOutlineSuggestionStep = createStep({
       status: "completed",
       activeStepId: "review",
       completeThrough: "review",
-      message: "Outline ready for review.",
+      message: "大纲已完成，请确认内容。",
       progress: 100,
       outline,
     });
@@ -650,6 +670,7 @@ export const presentationHtmlGenerationStep = createStep({
 
       safeWrite(writer, {
         type: "data-presentationHtml",
+        id: "html-progress",
         data: {
           status: "in-progress",
           ...rest,
@@ -670,7 +691,7 @@ export const presentationHtmlGenerationStep = createStep({
     writeHtmlProgress({
       activeStepId: "prepare",
       phase: "structure",
-      message: "Preparing selected slides for HTML generation...",
+      message: "正在整理已确认的页面…",
       progress: 10,
     });
 
@@ -689,7 +710,7 @@ export const presentationHtmlGenerationStep = createStep({
     writeHtmlProgress({
       activeStepId: "load-skill",
       phase: "html",
-      message: "Loading frontend-slides design instructions...",
+      message: "正在读取配色和版式要求…",
       progress: 24,
     });
 
@@ -700,37 +721,23 @@ export const presentationHtmlGenerationStep = createStep({
 
       const runFrontendSlidesAttempt = async (prompt: string, attempt: "initial" | "repair") => {
         throwIfPresentationHtmlGenerationCancelled(abortSignal);
-        const attemptStartedAt = Date.now();
-        const stream = await withPresentationTimeout(
-          frontendSlidesAgent.stream(
-            [{ role: "user", content: prompt }],
-            {
-              abortSignal,
-              modelSettings: { maxOutputTokens: HTML_MAX_OUTPUT_TOKENS },
-            },
-          ),
-          FRONTEND_SLIDES_TIMEOUT_MS,
-          `frontend-slides ${attempt} generation did not start within ${Math.round(FRONTEND_SLIDES_TIMEOUT_MS / 1000)} seconds`,
-        );
+        const generation = modelAttempt(abortSignal, FRONTEND_SLIDES_TIMEOUT_MS);
+        const stream = await generation.wait(frontendSlidesAgent.stream(
+          [{ role: "user", content: prompt }],
+          {
+            abortSignal: generation.signal,
+            modelSettings: { maxOutputTokens: HTML_MAX_OUTPUT_TOKENS },
+          },
+        ));
         throwIfPresentationHtmlGenerationCancelled(abortSignal);
         let output = "";
         let lastProgressWrite = 0;
-        let streamCompletedNormally = false;
         const reader = stream.fullStream.getReader();
 
         try {
-          while (Date.now() - attemptStartedAt <= FRONTEND_SLIDES_TIMEOUT_MS) {
-            throwIfPresentationHtmlGenerationCancelled(abortSignal);
-            const { done, value } = await withPresentationTimeout(
-              reader.read(),
-              HTML_STREAM_IDLE_TIMEOUT_MS,
-              `frontend-slides ${attempt} generation stream was idle for ${Math.round(HTML_STREAM_IDLE_TIMEOUT_MS / 1000)} seconds`,
-            );
-            throwIfPresentationHtmlGenerationCancelled(abortSignal);
-            if (done) {
-              streamCompletedNormally = true;
-              break;
-            }
+          while (true) {
+            const { done, value } = await generation.wait(reader.read(), HTML_STREAM_IDLE_TIMEOUT_MS);
+            if (done) break;
 
             const textDelta = getTextDelta(value);
             if (!textDelta) continue;
@@ -742,32 +749,28 @@ export const presentationHtmlGenerationStep = createStep({
                 activeStepId: attempt === "repair" ? "regenerate" : "compose",
                 phase: output.length > 6_000 ? "styles" : "html",
                 message: attempt === "repair"
-                  ? "Regenerating a complete frontend-slides document..."
+                  ? "正在重新生成完整演示文稿…"
                   : output.length > 6_000
-                    ? "Applying frontend-slides layout, styling, and motion..."
-                    : "Writing the presentation HTML document...",
+                    ? "正在应用版式、样式和动效…"
+                    : "正在编写演示文稿…",
                 progress: Math.min(82, 40 + Math.floor(output.length / 350)),
                 generator: "frontend-slides",
                 generatedCharacters: output.length,
-                stepDetail: `${Math.max(1, Math.round(output.length / 1024))} KB generated`,
+                stepDetail: `已生成 ${output.length} 个字符`,
               });
             }
           }
         } catch (error) {
-          await reader.cancel().catch(() => undefined);
+          void reader.cancel().catch(() => undefined);
           throw error;
         } finally {
           reader.releaseLock();
         }
 
         throwIfPresentationHtmlGenerationCancelled(abortSignal);
-        if (Date.now() - attemptStartedAt > FRONTEND_SLIDES_TIMEOUT_MS) {
-          await stream.fullStream.cancel().catch(() => undefined);
-          throw new Error(`frontend-slides ${attempt} generation timed out after ${Math.round(FRONTEND_SLIDES_TIMEOUT_MS / 1000)} seconds`);
-        }
-        if (!output.trim() && streamCompletedNormally) {
-          output = await getCompletedStreamText(stream);
-          throwIfPresentationHtmlGenerationCancelled(abortSignal);
+        if (!output.trim()) {
+          const text = stream.text;
+          if (text) output = await generation.wait(text, HTML_STREAM_IDLE_TIMEOUT_MS);
         }
         return output;
       };
@@ -778,6 +781,15 @@ export const presentationHtmlGenerationStep = createStep({
           ensureFrontendSlidesViewportFill(document),
           frontendSlidesInput.styleSpec,
         );
+        writeHtmlProgress({
+          activeStepId: "validate",
+          phase: "styles",
+          message: "正在核对页数、样式和翻页功能…",
+          progress: 88,
+          generator: "frontend-slides",
+          regenerationReason,
+          generatedCharacters: normalizedDocument.length,
+        });
         assertFrontendSlidesDocument(
           normalizedDocument,
           frontendSlidesInput.slides.length,
@@ -789,7 +801,7 @@ export const presentationHtmlGenerationStep = createStep({
       writeHtmlProgress({
         activeStepId: "compose",
         phase: "html",
-        message: "Designing slide layouts with Mastra and frontend-slides rules...",
+        message: "正在设计每页的布局…",
         progress: 36,
       });
 
@@ -800,17 +812,18 @@ export const presentationHtmlGenerationStep = createStep({
           "initial",
         )),
         repairAttempt: async (initialError) => {
-          const initialFailure = initialError instanceof Error ? initialError.message : String(initialError);
+          const initialFailure = initialError instanceof FrontendSlidesValidationError
+            ? initialError.message
+            : "The model did not return a complete presentation";
           includeRegenerationStep = true;
           regenerationReason = `Initial frontend-slides attempt failed: ${initialFailure}`;
           console.warn("Presentation HTML generation: retrying with frontend-slides after the initial attempt failed", {
-            initialFailure,
             expectedSlideCount: frontendSlidesInput.slides.length,
           });
           writeHtmlProgress({
             activeStepId: "regenerate",
             phase: "html",
-            message: "The first attempt failed; regenerating the complete deck with frontend-slides...",
+            message: "首版未通过检查，正在重新生成…",
             progress: 38,
             generator: "frontend-slides",
             regenerationReason,
@@ -831,18 +844,17 @@ export const presentationHtmlGenerationStep = createStep({
         regeneratedAfterInitialFailure: Boolean(regenerationReason),
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      const logContext = { message, error };
+      const message = error instanceof FrontendSlidesValidationError ? error.message : "HTML generation did not complete";
       if (isPresentationHtmlGenerationCancellation(error, abortSignal)) {
-        console.warn("frontend-slides Mastra generation cancelled by the client:", logContext);
+        console.warn("frontend-slides Mastra generation cancelled by the client");
       } else {
-        console.error("frontend-slides Mastra generation failed; no alternate generator is allowed:", logContext);
+        console.error("frontend-slides Mastra generation failed");
       }
       writeHtmlProgress({
         status: "failed",
         activeStepId: includeRegenerationStep ? "regenerate" : "compose",
         phase: "html",
-        message: `Presentation HTML generation failed: ${message}`,
+        message: "未能生成完整演示文稿，请重试。",
         progress: 100,
         generator: "frontend-slides",
         regenerationReason,
@@ -850,30 +862,11 @@ export const presentationHtmlGenerationStep = createStep({
       throw new Error(`frontend-slides generation failed: ${message}`);
     }
 
-    if (!html) {
-      throw new Error("HTML generation finished without returning any HTML content");
-    }
-
-    html = stripHtmlCodeFence(html);
-    writeHtmlProgress({
-      activeStepId: "validate",
-      phase: "styles",
-      message: "Checking slide count and document completeness...",
-      progress: 88,
-      generator,
-      regenerationReason,
-      generatedCharacters: html.length,
-    });
-    assertFrontendSlidesDocument(
-      html,
-      frontendSlidesInput.slides.length,
-      frontendSlidesInput.styleSpec,
-    );
-
+    throwIfPresentationHtmlGenerationCancelled(abortSignal);
     writeHtmlProgress({
       activeStepId: "save",
       phase: "bundle",
-      message: "Saving preview document...",
+      message: "正在保存预览文件…",
       progress: 92,
       generator,
       regenerationReason,
@@ -881,13 +874,13 @@ export const presentationHtmlGenerationStep = createStep({
     });
 
     html = await embedMaterialImages(html, inputData.sourceIds ?? []);
+    throwIfPresentationHtmlGenerationCancelled(abortSignal);
     const saveStartedAt = Date.now();
     const htmlUrl = await saveHtmlToFile(html, { prefix: "presentation-deck" });
     console.log("Presentation HTML generation: saved preview document", {
       timestamp: new Date().toISOString(),
       durationMs: Date.now() - saveStartedAt,
       totalDurationMs: Date.now() - stepStartedAt,
-      htmlUrl,
     });
 
     abortSignal?.throwIfAborted();
@@ -897,11 +890,7 @@ export const presentationHtmlGenerationStep = createStep({
         ? Boolean(getAgentProposal(inputData.artifact.proposalId))
         : false;
       if (inputData.artifact.proposalId && !proposalIsAvailable) {
-        console.warn("Presentation proposal state is unavailable in this server instance; publishing with artifact version validation only", {
-          proposalId: inputData.artifact.proposalId,
-          operationId: inputData.artifact.operationId,
-          deckId: inputData.artifact.deckId,
-        });
+        console.warn("Presentation proposal unavailable in this instance, publishing with artifact version validation only");
       }
       if (proposalIsAvailable && inputData.artifact.proposalId && inputData.artifact.executionId) {
         assertProposalExecution(inputData.artifact.proposalId, inputData.artifact.executionId);
@@ -911,7 +900,7 @@ export const presentationHtmlGenerationStep = createStep({
         brief: {
           topic: inputData.topic,
           audience: inputData.audience ?? "General audience",
-          pageCount: inputData.pageCount ?? inputData.outline.slides.length,
+          pageCount: inputData.outline.slides.length,
           style: inputData.style ?? "Polished modern presentation",
           sourceIds: inputData.sourceIds,
           requirements: inputData.requirements,
@@ -931,16 +920,17 @@ export const presentationHtmlGenerationStep = createStep({
 
     safeWrite(writer, {
       type: "data-presentationHtml",
+      id: "html-progress",
       data: {
         status: "completed",
         phase: "bundle",
-        message: "HTML presentation ready.",
+        message: "演示文稿已完成。",
         progress: 100,
         generator,
         regenerationReason,
         generatedCharacters: html.length,
         lastUpdatedAt: Date.now(),
-        steps: updateHtmlProgressSteps("save", "Preview document saved.", {
+        steps: updateHtmlProgressSteps("save", "预览文件已保存。", {
           includeRegeneration: includeRegenerationStep,
           completeThrough: "save",
         }),

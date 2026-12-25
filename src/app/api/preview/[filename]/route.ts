@@ -1,42 +1,44 @@
-import { readFile } from "fs/promises";
-import { NextResponse } from "next/server";
-import path from "path";
-import { resolveGeneratedSlidesDir } from "@/src/utils/save-html-to-file";
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
+import path from "node:path";
+import { Readable } from "node:stream";
+import { deckPreviewHeaders } from "@/src/utils/presentation-preview-policy.mjs";
+import { isDeckFilename, resolveGeneratedSlidesDir } from "@/src/utils/save-html-to-file";
 
 export async function GET(
   _request: Request,
   { params }: { params: Promise<{ filename: string }> },
 ) {
   const { filename } = await params;
-
-  if (
-    !filename.endsWith(".html")
-    || filename.includes("..")
-    || filename.includes("/")
-    || filename.includes("\\")
-  ) {
-    return NextResponse.json({ error: "Invalid filename" }, { status: 400 });
+  if (!isDeckFilename(filename)) {
+    return Response.json({ error: "Invalid filename" }, { status: 400 });
   }
 
+  const filePath = path.join(resolveGeneratedSlidesDir().dir, filename);
   try {
-    const output = resolveGeneratedSlidesDir();
-    const filePath = path.join(output.dir, filename);
-    const html = await readFile(filePath, "utf8");
-
-    return new NextResponse(html, {
-      headers: {
-        "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": output.source === "vercel"
-          ? "no-store"
-          : "public, max-age=31536000, immutable",
-      },
-    });
+    const file = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      if (!(await file.stat()).isFile()) {
+        await file.close();
+        return Response.json({ error: "File not found" }, { status: 404 });
+      }
+      // Limit queued chunks for decks containing large embedded images. The
+      // read stream closes its own file descriptor on EOF and cancellation.
+      const chunks = file.createReadStream({ highWaterMark: 256 * 1024 });
+      const stream = Readable.toWeb(chunks, { strategy: { highWaterMark: 1 } });
+      return new Response(stream as ReadableStream<Uint8Array>, {
+        headers: { ...deckPreviewHeaders, "Content-Type": "text/html; charset=utf-8" },
+      });
+    } catch (error) {
+      await file.close();
+      throw error;
+    }
   } catch (error) {
-    console.error("Failed to serve generated presentation preview:", {
-      filename,
-      error,
-    });
-
-    return NextResponse.json({ error: "File not found" }, { status: 404 });
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") {
+      return Response.json({ error: "File not found" }, { status: 404 });
+    }
+    console.error("Failed to open presentation preview", { code });
+    return Response.json({ error: "Preview unavailable" }, { status: 500 });
   }
 }

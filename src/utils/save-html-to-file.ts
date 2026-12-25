@@ -8,8 +8,7 @@ export type SaveHtmlToFileOptions = {
 
 export type GeneratedSlidesDir = {
   dir: string;
-  servedByStatic: boolean;
-  source: "custom" | "vercel" | "public";
+  source: "custom" | "vercel" | "local";
 };
 
 function getProjectRoot() {
@@ -28,7 +27,6 @@ export function resolveGeneratedSlidesDir(): GeneratedSlidesDir {
   if (process.env.GENERATED_SLIDES_DIR) {
     return {
       dir: process.env.GENERATED_SLIDES_DIR,
-      servedByStatic: false,
       source: "custom",
     };
   }
@@ -36,16 +34,19 @@ export function resolveGeneratedSlidesDir(): GeneratedSlidesDir {
   if (process.env.VERCEL === "1") {
     return {
       dir: path.join("/tmp", "generated-slides"),
-      servedByStatic: false,
       source: "vercel",
     };
   }
 
   return {
-    dir: path.join(getProjectRoot(), "public", "generated-slides"),
-    servedByStatic: true,
-    source: "public",
+    // New runtime files must go through the API even in production Next builds.
+    dir: path.join(getProjectRoot(), "generated-slides"),
+    source: "local",
   };
+}
+
+export function isDeckFilename(filename: string) {
+  return /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,249}\.html$/.test(filename) && !filename.includes("..");
 }
 
 function wait(ms: number) {
@@ -65,36 +66,21 @@ export async function saveHtmlToFile(
 ): Promise<string> {
   const prefix = options?.prefix ?? "presentation";
   const fileName = `${prefix}-${randomUUID()}.html`;
+  if (!isDeckFilename(fileName)) throw new Error("Invalid presentation filename prefix");
   const output = resolveGeneratedSlidesDir();
   const filePath = path.join(output.dir, fileName);
 
-  await mkdir(output.dir, { recursive: true });
+  await mkdir(output.dir, { recursive: true, mode: 0o700 });
 
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      await writeFile(filePath, html, "utf8");
-
-      console.log("Generated presentation HTML saved:", {
-        filePath,
-        size: html.length,
-        servedByStatic: output.servedByStatic,
-        source: output.source,
-      });
-
-      return output.servedByStatic
-        ? `/generated-slides/${fileName}`
-        : `/api/preview/${fileName}`;
+      await writeFile(filePath, html, { mode: 0o600, encoding: "utf8" });
+      // Possession of this URL grants access to the document. Keep it out of logs.
+      return `/api/preview/${fileName}`;
     } catch (error) {
       lastError = error;
-      console.error("Failed to save generated presentation HTML:", {
-        filePath,
-        attempt,
-        retriesLeft: 3 - attempt,
-        error,
-      });
-
       if (attempt < 3) {
         await wait(1_000);
       }

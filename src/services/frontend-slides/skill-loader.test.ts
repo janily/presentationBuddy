@@ -31,3 +31,32 @@ describe("frontend-slides file boundary", () => {
     })).rejects.toThrow(/outside the frontend-slides skill directory/);
   });
 });
+
+describe("deployed skill assets", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("shares immutable production reads and never retains a failed read", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const skill = path.join(fixtureRoot, ".claude/skills/frontend-slides/SKILL.md");
+    await rm(skill);
+    await expect(loadFrontendSlidesFinalContext()).rejects.toThrow(/ENOENT/);
+    await writeFile(skill, "Recovered");
+    const recovered = await loadFrontendSlidesFinalContext();
+    await rm(skill);
+    expect(await loadFrontendSlidesFinalContext()).toEqual(recovered);
+  });
+
+  it("sees local edits during development", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    await loadFrontendSlidesFinalContext();
+    await writeFile(path.join(fixtureRoot, ".claude/skills/frontend-slides/SKILL.md"), "Updated");
+    expect((await loadFrontendSlidesFinalContext()).skill).toBe("Updated");
+  });
+
+  it("never reads an unrelated file inside the skill in place of a design", async () => {
+    const style = getFrontendSlideStyle("bold-template-vellum")!;
+    await expect(loadFrontendSlidesFinalContext({
+      ...style, boldTemplate: { ...style.boldTemplate!, designMd: "SKILL.md" },
+    })).rejects.toThrow(/selected template/);
+  });
+});

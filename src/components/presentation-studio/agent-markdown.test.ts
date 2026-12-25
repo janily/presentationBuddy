@@ -27,3 +27,9 @@ describe("AgentMarkdown", () => {
     expect(html).not.toContain("<script>");
   });
 });
+
+it("keeps image descriptions without embedding third-party tracking pixels", () => {
+  const html = renderToStaticMarkup(createElement(AgentMarkdown, null, "![图表](https://example.org/chart)"));
+  expect(html).toContain("图表");
+  expect(html).not.toContain("example.org");
+});

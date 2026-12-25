@@ -1,3 +1,5 @@
+import { paletteText } from "./palette-contrast";
+import { deckElements } from "./deck-elements";
 import type { FrontendSlidesStyleSpec } from "./style-schema";
 
 const STYLE_CONTRACT_MARKER = 'data-presentation-buddy-style-contract="v1"';
@@ -19,6 +21,8 @@ function buildStyleContractStyle(styleSpec: FrontendSlidesStyleSpec) {
   return `<style ${STYLE_CONTRACT_MARKER}>
 :root {
   --presentation-style-background: ${styleSpec.palette.background};
+  --presentation-stage-text: ${paletteText(styleSpec.palette, "background")};
+  --presentation-surface-text: ${paletteText(styleSpec.palette, "surface")};
   --presentation-style-accent: ${styleSpec.palette.accent};
   --presentation-style-display-font: "${escapeCssString(styleSpec.typography.display)}";
   --presentation-style-body-font: "${escapeCssString(styleSpec.typography.body)}";
@@ -27,24 +31,17 @@ function buildStyleContractStyle(styleSpec: FrontendSlidesStyleSpec) {
 }
 
 function ensureDeckStageStyleIdentity(html: string, styleId: string) {
-  let updated = false;
-  const escapedStyleId = escapeHtmlAttribute(styleId);
+  const styleIdentity = `data-presentation-style="${escapeHtmlAttribute(styleId)}"`;
+  for (const { tag, offset, classes } of deckElements(html)) {
+    if (!classes.includes("deck-stage")) continue;
 
-  return html.replace(/<[^>]+>/g, (tag) => {
-    if (updated) return tag;
-
-    const classValue = tag.match(/\bclass\s*=\s*(["'])(.*?)\1/i)?.[2] ?? "";
-    if (!classValue.split(/\s+/).includes("deck-stage")) return tag;
-
-    updated = true;
-    const styleIdentity = `data-presentation-style="${escapedStyleId}"`;
     const existingIdentity = /\sdata-presentation-style(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/i;
-    if (existingIdentity.test(tag)) {
-      return tag.replace(existingIdentity, ` ${styleIdentity}`);
-    }
-
-    return tag.replace(/\s*(\/?)>$/, ` ${styleIdentity}$1>`);
-  });
+    const updated = existingIdentity.test(tag)
+      ? tag.replace(existingIdentity, ` ${styleIdentity}`)
+      : tag.replace(/\s*(\/?)>$/, ` ${styleIdentity}$1>`);
+    return html.slice(0, offset) + updated + html.slice(offset + tag.length);
+  }
+  return html;
 }
 
 export function ensureFrontendSlidesStyleContract(

@@ -18,7 +18,7 @@ export function MaterialAttachments({ materials, disabled }: { materials: Source
   const sentCount = materials.items.filter(item => item.sent).length;
   return <div className="space-y-2">
     <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
-      <label className={`inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-light)] px-2 py-1.5 hover:text-[var(--accent-terracotta)] ${disabled ? 'pointer-events-none opacity-50' : ''}`}>
+      <label className={`inline-flex shrink-0 cursor-pointer whitespace-nowrap items-center gap-1 rounded-lg border border-[var(--border-light)] px-2 py-1.5 focus-within:ring-2 focus-within:ring-accent-terracotta hover:text-[var(--accent-terracotta)] ${disabled ? 'pointer-events-none opacity-50' : ''}`}>
         <Paperclip className="h-4 w-4" />上传资料
         <input type="file" multiple accept={MATERIAL_ACCEPT} disabled={disabled} className="sr-only" aria-label="上传资料" onChange={event => { materials.add(Array.from(event.target.files || [])); event.target.value = ''; }} />
       </label>

@@ -4,11 +4,13 @@ import type { SourceMaterialsController } from "@/src/hooks/use-source-materials
 import { MaterialAttachments, SentAttachments } from "./material-attachments";
 
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Brain, FileText, RefreshCcw, RotateCcw, Send, Sparkles, Square, X } from "lucide-react";
+import { AlertTriangle, Brain, FileText, RefreshCcw, Send, Sparkles, Square, X, ArrowUpRight, Presentation, TrendingUp, ChartPie } from "lucide-react";
 import type { StudioErrorSource, StudioPhase } from "./use-studio-phase";
 import type { AgentMessage } from "./agent-message-model";
 import type { AgentQuickActionChoice, AgentQuickCommand } from "./agent-quick-actions";
-import AgentMarkdown from "./agent-markdown";
+import dynamic from "next/dynamic";
+
+const AgentMarkdown = dynamic(() => import("./agent-markdown"));
 
 export type { AgentMessage } from "./agent-message-model";
 
@@ -27,7 +29,7 @@ interface AgentPanelProps {
   onRetry: (kind: StudioErrorSource) => void;
   onQueueAfterGeneration: (messageId: string, message: string) => void;
   onRestartWithMessage: (messageId: string, message: string) => void;
-  onStartOver: () => void;
+  chosenStyle?: string;
 }
 
 type SuggestedPrompt = {
@@ -72,9 +74,9 @@ const phaseCopy: Record<StudioPhase, { placeholder: string; prompts: SuggestedPr
 };
 
 const emptyStatePrompts = [
-  "帮我做一份产品发布会的演示文稿",
-  "为投资人准备一份 10 页的融资路演",
-  "给团队做一份季度复盘汇报",
+  { label: "产品发布会", icon: Presentation, text: "为新产品发布会做一份 8 页演示，面向潜在客户，突出使用场景和核心价值。" },
+  { label: "融资路演", icon: TrendingUp, text: "为投资人准备一份 10 页的融资路演，重点介绍市场机会、产品优势和增长计划。" },
+  { label: "季度复盘", icon: ChartPie, text: "为产品团队做 4 页季度复盘，梳理目标、进展、用户反馈和下一步行动。" },
 ];
 
 function TypingDots() {
@@ -195,21 +197,19 @@ function ReasoningSummary({
 
 function EmptyState({ onPrompt }: { onPrompt: (prompt: string) => void }) {
   return (
-    <div className="flex h-full flex-col items-center justify-center px-6 text-center">
-      <div className="mb-5 flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--accent-terracotta)]/10 text-[var(--accent-terracotta)]">
-        <Sparkles className="h-7 w-7" />
+    <div className="min-h-0 flex-1 overflow-auto px-5 py-5 sm:px-7 sm:pt-8">
+      <div className="mb-5 hidden size-11 sm:grid place-items-center rounded-xl bg-accent-terracotta/10 text-accent-terracotta">
+        <Sparkles className="size-6" />
       </div>
-      <h3 className="text-lg font-semibold text-[var(--text-primary)]">想做什么演示文稿？</h3>
-      <p className="mt-2 max-w-xs text-sm leading-6 text-[var(--text-muted)]">告诉我主题、受众和大致页数，我会先生成大纲给你确认。</p>
-      <div className="mt-6 w-full max-w-xs space-y-2">
-        {emptyStatePrompts.map((prompt) => (
-          <button
-            key={prompt}
-            type="button"
-            onClick={() => onPrompt(prompt)}
-            className="w-full rounded-xl border border-[var(--border-light)] bg-[var(--bg-card)] px-4 py-3 text-left text-sm text-[var(--text-secondary)] transition hover:border-[var(--accent-terracotta)] hover:text-[var(--accent-terracotta)]"
-          >
-            {prompt}
+      <h2 className="text-[23px] leading-snug font-semibold tracking-tight">想做什么演示文稿？</h2>
+      <p className="mt-3 text-[15px] leading-7 text-text-secondary">告诉我主题、受众和页数，或上传资料。我会先整理大纲，等你确认后再生成。</p>
+      <h3 className="mt-4 mb-3 text-sm text-text-muted sm:mt-6">从示例开始</h3>
+      <div className="grid gap-2.5">
+        {emptyStatePrompts.map(({ label, icon: Icon, text }) => (
+          <button key={label} type="button" onClick={() => onPrompt(text)}
+            className="group flex w-full items-center gap-3 rounded-xl border border-border-light px-4 py-2.5 sm:py-3 text-left text-[15px] transition hover:border-accent-terracotta hover:text-accent-terracotta">
+            <Icon className="size-[18px] text-accent-terracotta" />{label}
+            <ArrowUpRight className="ml-auto size-4 text-text-muted group-hover:text-accent-terracotta" />
           </button>
         ))}
       </div>
@@ -292,7 +292,7 @@ function CompleteBubble({ message }: { message: Extract<AgentMessage, { kind: "c
   return (
     <div className="flex justify-start">
       <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl border border-[var(--border-light)] bg-[var(--bg-card)] px-4 py-3 text-sm leading-6 text-[var(--text-secondary)]">
-        已生成 {message.slideCount} 页演示文稿，预览在左侧。想调整哪里，直接告诉我。
+        已生成 {message.slideCount} 页演示文稿，可在预览中全屏播放或下载。想调整哪里，直接告诉我。
       </div>
     </div>
   );
@@ -374,10 +374,11 @@ export default function AgentPanel({
   onRetry,
   onQueueAfterGeneration,
   onRestartWithMessage,
-  onStartOver,
+  chosenStyle,
 }: AgentPanelProps) {
   const [input, setInput] = useState("");
   const [isPinnedToBottom, setIsPinnedToBottom] = useState(true);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const phaseConfig = phaseCopy[phase];
   const pendingAttachments = materials.items.filter(item => !item.sent);
@@ -385,10 +386,10 @@ export default function AgentPanel({
     || (pendingAttachments.length > 0 && (phase === "generating" || phase === "outlining"));
   const canSend = (input.trim().length > 0 || pendingAttachments.length > 0) && !isSending && !attachmentsBlocked;
   const prompts = useMemo(() => phaseConfig.prompts, [phaseConfig.prompts]);
-  const isEmpty = phase === "briefing" && messages.length === 0;
+  const isEmpty = phase === "briefing" && messages.length === 0 && !isSending;
   const statusText = phase === "outlining" ? "正在生成大纲…" : phase === "generating" ? "正在生成演示文稿…" : null;
   const lastMessageFingerprint = useMemo(() => {
-    const lastMessage = messages.at(-1);
+    const lastMessage = messages.findLast(m => m.role !== "system");
     if (!lastMessage) return "";
     if (lastMessage.role === "assistant" || lastMessage.role === "user") {
       return `${lastMessage.id}:${lastMessage.content}:${lastMessage.reasoningSummary ?? ""}:${lastMessage.streamState ?? ""}`;
@@ -398,7 +399,7 @@ export default function AgentPanel({
 
   useEffect(() => {
     if (!isPinnedToBottom) return;
-    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
+    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "instant" });
   }, [messages.length, lastMessageFingerprint, progressMessage, isSending, isPinnedToBottom]);
 
   const handleScroll = () => {
@@ -413,6 +414,7 @@ export default function AgentPanel({
     const trimmedPrompt = prompt.trim();
     if ((!trimmedPrompt && !pendingAttachments.length) || isSending || attachmentsBlocked) return;
     const isDraft = input === prompt;
+    setIsPinnedToBottom(true);
     if (isDraft) setInput("");
     try {
       const accepted = await onSend(trimmedPrompt || "请根据这些资料制作演示文稿");
@@ -432,24 +434,8 @@ export default function AgentPanel({
       onDragOver={event => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); }}
       onDrop={event => { event.preventDefault(); if (!isSending) materials.add(Array.from(event.dataTransfer.files)); }}
     >
-      <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-light)] px-4 py-3">
-        <div className="flex items-center gap-2">
-          <Sparkles className="h-4 w-4 text-[var(--accent-terracotta)]" />
-          <h2 className="font-semibold text-[var(--text-primary)]">Presentation Buddy</h2>
-        </div>
-        <button
-          type="button"
-          onClick={onStartOver}
-          aria-label="重新开始"
-          title="重新开始"
-          className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-card)] hover:text-[var(--text-primary)]"
-        >
-          <RotateCcw className="h-4 w-4" />
-        </button>
-      </div>
-
       {isEmpty ? (
-        <EmptyState onPrompt={sendPrompt} />
+        <EmptyState onPrompt={text => { setInput(text); inputRef.current?.focus(); }} />
       ) : (
         <div ref={scrollRef} onScroll={handleScroll} className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-5">
           {messages.map((message) => {
@@ -474,6 +460,7 @@ export default function AgentPanel({
             }
 
             if (message.kind === "generation-request") {
+              if (phase !== "generating") return null;
               return (
                 <GenerationRequestCard
                   key={message.id}
@@ -501,7 +488,7 @@ export default function AgentPanel({
                   <SentAttachments attachments={message.attachments} />
                   {hasVisibleContent
                     ? message.role === "assistant"
-                      ? <AgentMarkdown>{message.content}</AgentMarkdown>
+                      ? isStreamingText ? <span className="whitespace-pre-wrap">{message.content}</span> : <AgentMarkdown>{message.content}</AgentMarkdown>
                       : message.content
                     : null}
                   {isStreamingText && hasVisibleContent ? <span className="ml-1 inline-block h-4 w-1 animate-pulse rounded bg-[var(--text-muted)] align-[-2px]" /> : null}
@@ -522,7 +509,7 @@ export default function AgentPanel({
             );
           })}
 
-          {statusText ? <StatusRow text={statusText} onCancel={phase === "generating" ? onCancel : undefined} /> : null}
+          {statusText ? <StatusRow text={statusText} onCancel={onCancel} /> : null}
 
           {isSending && !statusText && !messages.some((message) => message.role === "assistant" && message.isStreaming) ? (
             <PendingReply message={progressMessage} />
@@ -530,7 +517,7 @@ export default function AgentPanel({
         </div>
       )}
 
-      <div className="shrink-0 space-y-3 border-t border-[var(--border-light)] p-4">
+      <div className="max-h-[65%] shrink-0 space-y-3 overflow-auto border-t border-border-light p-4 sm:p-5">
         {prompts.length > 0 ? (
           <div className="flex flex-wrap gap-2">
             {prompts.map((prompt) => (
@@ -547,11 +534,13 @@ export default function AgentPanel({
           </div>
         ) : null}
 
+        {chosenStyle && <p className="text-sm font-medium text-accent-terracotta" role="status">已选风格 · {chosenStyle}</p>}
         <MaterialAttachments materials={materials} disabled={isSending} />
         {pendingAttachments.length > 0 && (phase === "generating" || phase === "outlining") && <p className="text-xs text-[var(--text-muted)]">资料已暂存，请等待当前任务完成或停止后发送。</p>}
-        <form onSubmit={handleSubmit} className="flex gap-2">
+        <form onSubmit={handleSubmit} className="relative rounded-xl border border-border-medium bg-white p-3 transition focus-within:border-accent-terracotta focus-within:ring-2 focus-within:ring-accent-terracotta/10">
           <label className="sr-only" htmlFor="agent-prompt">演示文稿请求</label>
           <textarea
+            ref={inputRef}
             id="agent-prompt"
             value={input}
             onChange={(event) => setInput(event.target.value)}
@@ -566,8 +555,10 @@ export default function AgentPanel({
               }
             }}
             placeholder={isSending ? "可以先写下一条，回复完成后发送…" : phaseConfig.placeholder}
-            className="input min-h-20 min-w-0 flex-1 resize-none"
+            className="block min-h-16 w-full resize-none text-base outline-none placeholder:text-text-muted focus-visible:outline-none sm:text-[15px]"
           />
+          <div className="mt-1 flex items-center justify-between gap-2">
+          <p className="text-xs text-text-muted">Enter 发送 · Shift+Enter 换行</p>
           {isSending ? (
             <button
               type="button"
@@ -588,15 +579,15 @@ export default function AgentPanel({
             <button
               type="submit"
               disabled={!canSend}
-              className="inline-flex h-11 w-20 shrink-0 items-center justify-center gap-1.5 self-end rounded-xl bg-[var(--accent-terracotta)] text-sm font-medium text-white shadow-md transition-colors hover:bg-[var(--accent-terracotta-light)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-terracotta)] disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex h-11 w-20 shrink-0 items-center justify-center gap-1.5 self-end rounded-xl bg-[var(--accent-terracotta)] text-sm font-medium text-white transition-colors hover:bg-[var(--accent-terracotta-light)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-terracotta)] disabled:cursor-not-allowed disabled:opacity-50"
               aria-label="发送演示文稿请求"
             >
               <Send className="h-4 w-4" aria-hidden="true" />
               发送
             </button>
           )}
+          </div>
         </form>
-        <p className="text-xs text-[var(--text-muted)]">Enter 发送 · Shift+Enter 换行</p>
       </div>
     </section>
   );

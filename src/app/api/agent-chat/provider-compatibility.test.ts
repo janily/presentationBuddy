@@ -119,3 +119,23 @@ describe("compatible provider conversation", () => {
     expect(doGenerate.mock.calls[0][0].prompt.some((message) => message.role === "system" && message.content.includes("readyToGenerate"))).toBe(true);
   });
 });
+
+it("executes an explicit proposal card without a model call and deduplicates retries", async () => {
+  const { saveAgentProposal, resetAgentProposalStore } = await import("@/src/services/agent-proposals/proposal-store");
+  resetAgentProposalStore();
+  saveAgentProposal({
+    proposalId: "test", deckId: "a", action: "revise-content", baseVersion: 1, status: "pending",
+    instruction: "Include feedback", userFacingSummary: "Summarize", requiresOutlineReview: false,
+    createdAt: new Date().toISOString(),
+  });
+  const confirm = async (deckId: string) => {
+    const response = await POST(new Request("http://localhost/api/agent-chat", {
+      method: "POST", body: JSON.stringify({ confirmProposalId: "test", deckId, version: 1 }),
+    }));
+    return response.text();
+  };
+  expect(await confirm("other")).not.toContain("Include feedback");
+  expect(await confirm("a")).toContain('"nextAction":"execute-proposal"');
+  expect(await confirm("a")).not.toContain('"nextAction":"execute-proposal"');
+  expect(getAgent).not.toHaveBeenCalled();
+});

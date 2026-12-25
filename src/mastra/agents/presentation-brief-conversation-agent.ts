@@ -2,7 +2,10 @@ import { Agent } from "@mastra/core";
 import z from "zod";
 import { getConfiguredModel } from "../../utils/model-provider";
 
-const DEFAULT_PRESENTATION_BRIEF_MODEL = "gemini-3.5-flash";
+const briefProvider = process.env.PRESENTATION_BRIEF_PROVIDER?.trim() || process.env.MODEL_PROVIDER?.trim() || "openrouter";
+const DEFAULT_PRESENTATION_BRIEF_MODEL = briefProvider.toLowerCase() === "openrouter"
+  ? "google/gemini-3-flash-preview"
+  : "gemini-3.5-flash";
 
 export const briefDecisionSchema = z.object({
   reply: z.string().describe("The conversational reply shown to the user, in the user's language."),

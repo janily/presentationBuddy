@@ -7,11 +7,26 @@ type ArtifactIdentity = {
 
 const globalProposalStore = globalThis as typeof globalThis & {
   __presentationBuddyAgentProposals?: Map<string, AgentActionProposal>;
+  __pendingByDeck?: Map<string, string>;
+  __proposalExpiry?: Map<string, number>;
 };
+
+const pendingByDeck = globalProposalStore.__pendingByDeck ??= new Map<string, string>();
+const expiry = globalProposalStore.__proposalExpiry ??= new Map<string, number>();
 
 function getStore() {
   globalProposalStore.__presentationBuddyAgentProposals ??= new Map<string, AgentActionProposal>();
-  return globalProposalStore.__presentationBuddyAgentProposals;
+  const store = globalProposalStore.__presentationBuddyAgentProposals;
+  // Insertion order matches expiry. Only visit expired records, never all decks.
+  const now = Date.now();
+  for (const [id, expires] of expiry) {
+    if (expires > now) break;
+    const proposal = store.get(id);
+    if (proposal && pendingByDeck.get(proposal.deckId) === id) pendingByDeck.delete(proposal.deckId);
+    expiry.delete(id);
+    store.delete(id);
+  }
+  return store;
 }
 
 export function getAgentProposal(proposalId: string) {
@@ -20,11 +35,14 @@ export function getAgentProposal(proposalId: string) {
 
 export function saveAgentProposal(proposal: AgentActionProposal) {
   const store = getStore();
-  for (const [proposalId, current] of store.entries()) {
-    if (current.deckId === proposal.deckId && current.status === "pending") {
-      store.set(proposalId, { ...current, status: "superseded" });
-    }
+  const previousId = pendingByDeck.get(proposal.deckId);
+  const previous = previousId && store.get(previousId);
+  if (previous && previous.status === "pending") {
+    store.set(previous.proposalId, { ...previous, status: "superseded" });
   }
+  if (proposal.status === "pending") pendingByDeck.set(proposal.deckId, proposal.proposalId);
+  expiry.delete(proposal.proposalId);
+  expiry.set(proposal.proposalId, Date.now() + 24 * 60 * 60 * 1000);
   store.set(proposal.proposalId, proposal);
   return proposal;
 }
@@ -114,4 +132,6 @@ export function markProposalCancelled(proposalId: string, expectedExecutionId?: 
 
 export function resetAgentProposalStore() {
   getStore().clear();
+  pendingByDeck.clear();
+  expiry.clear();
 }

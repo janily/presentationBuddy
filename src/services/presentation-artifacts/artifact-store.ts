@@ -13,13 +13,20 @@ type SavePresentationArtifactInput = {
   htmlUrl?: string;
 };
 
+// The preview file owns the HTML. Optimistic locking needs only this index.
+// Like a cold instance, an evicted entry cannot detect stale versions.
+const MAX_CACHED_DECKS = 10_000;
+type ArtifactMetadata = Pick<DeckArtifact, "version" | "createdAt"> & {
+  sourceIds?: string[];
+};
+
 const globalArtifactStore = globalThis as typeof globalThis & {
-  __presentationBuddyArtifacts?: Map<string, DeckArtifact>;
+  __presentationBuddyArtifactIndex?: Map<string, ArtifactMetadata>;
 };
 
 function getStore() {
-  globalArtifactStore.__presentationBuddyArtifacts ??= new Map<string, DeckArtifact>();
-  return globalArtifactStore.__presentationBuddyArtifacts;
+  globalArtifactStore.__presentationBuddyArtifactIndex ??= new Map<string, ArtifactMetadata>();
+  return globalArtifactStore.__presentationBuddyArtifactIndex;
 }
 
 export function getPresentationArtifact(deckId: string) {
@@ -65,7 +72,16 @@ export function savePresentationArtifact(input: SavePresentationArtifactInput) {
     updatedAt: now,
   };
 
-  store.set(operation.deckId, artifact);
+  store.delete(operation.deckId);
+  if (store.size >= MAX_CACHED_DECKS) {
+    const oldest = store.keys().next();
+    if (!oldest.done) store.delete(oldest.value);
+  }
+  store.set(operation.deckId, {
+    version: artifact.version,
+    createdAt: artifact.createdAt,
+    sourceIds: input.brief.sourceIds?.slice(),
+  });
   return artifact;
 }
 

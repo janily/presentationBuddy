@@ -17,6 +17,11 @@ export function uploadSession(request: Request) {
   const token = materialSession(request) || randomBytes(32).toString('hex');
   return { token, owner: createHash('sha256').update(token).digest('hex') };
 }
+export function materialMessage(error: unknown) {
+  // Filesystem errors include absolute paths. A JSON parser may echo source text.
+  if (!(error instanceof Error) || 'path' in error || error instanceof SyntaxError) return '资料处理失败，请重试';
+  return error.message;
+}
 export function materialError(error: unknown, status = 400) {
-  return NextResponse.json({ error: error instanceof Error ? error.message : '资料处理失败，请重试' }, { status });
+  return NextResponse.json({ error: materialMessage(error) }, { status, headers: { 'Cache-Control': 'no-store' } });
 }

@@ -49,6 +49,7 @@ describe('material HTTP lifecycle', () => {
    const body = response.text();
    await entered;
    abort.abort();
+   expect((model.mock.calls[0][2] as AbortSignal).aborted).toBe(true);
    finish({ summary: 'late result', sections: [], facts: [], tables: [], uncertainties: [], imageDescription: '' });
    expect(await body).not.toContain('"type":"complete"');
    expect((await readMaterial(file.id, materialOwner(req(cookie)))).analysis).toBeUndefined();
@@ -58,4 +59,58 @@ describe('material HTTP lifecycle', () => {
    expect((await POST(new Request('http://localhost/api/materials', { method: 'POST', headers: { 'content-length': String(12 * 1024 * 1024) } }))).status).toBe(413);
    expect((await POST(new Request('http://localhost/api/materials', { method: 'POST', headers: { origin: 'http://evil.test' } }))).status).toBe(400);
  });
+});
+
+describe('concurrent readers of the same attachment', () => {
+  const result = { summary: 'Revenue 12', sections: [], facts: [], tables: [], uncertainties: [], imageDescription: '' };
+
+  it('shares a failed attempt across subscribers, and allows a later retry', async () => {
+    const { file, cookie } = await upload();
+    const context = { params: Promise.resolve({ id: file.id }) };
+    const attempt = Promise.withResolvers<never>();
+    model.mockImplementation(() => attempt.promise);
+    const readers = await Promise.all(Array.from({ length: 12 }, () => analyze(req(cookie), context)));
+    await vi.waitFor(() => expect(model).toHaveBeenCalled());
+    attempt.reject(new Error('模型暂时不可用'));
+    const bodies = await Promise.all(readers.map(response => response.text()));
+    for (const body of bodies) expect(body).toContain('"type":"error"');
+    expect(model).toHaveBeenCalledTimes(1);
+    model.mockResolvedValue(result);
+    expect(await (await analyze(req(cookie), context)).text()).toContain('"type":"complete"');
+    expect(model).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the shared request alive when only one reader disconnects', async () => {
+    const { file, cookie } = await upload();
+    const context = { params: Promise.resolve({ id: file.id }) };
+    const attempt = Promise.withResolvers<typeof result>();
+    model.mockImplementation(() => attempt.promise);
+    const first = await analyze(req(cookie), context);
+    await vi.waitFor(() => expect(model).toHaveBeenCalled());
+    const second = await analyze(req(cookie), context);
+    await first.body!.cancel();
+    const signal = model.mock.calls[0][2] as AbortSignal;
+    expect(signal.aborted).toBe(false);
+    attempt.resolve(result);
+    expect(await second.text()).toContain('"type":"complete"');
+    expect(model).toHaveBeenCalledTimes(1);
+  });
+});
+
+it('limits streaming uploads even when the claimed size is small', async () => {
+  const request = new Request('http://localhost/api/materials', {
+    method: 'POST',
+    headers: { 'content-type': 'multipart/form-data; boundary=test', 'content-length': '42' },
+    body: new Uint8Array(10 * 1024 * 1024 + 64 * 1024 + 1),
+  });
+  expect((await POST(request)).status).toBe(413);
+});
+
+it('does not expose storage paths over the model stream', async () => {
+  const { file, cookie } = await upload();
+  model.mockRejectedValueOnce(Object.assign(new Error('EACCES: /private/record.json'), { path: '/private/record.json' }));
+  const response = await analyze(req(cookie), { params: Promise.resolve({ id: file.id }) });
+  const body = await response.text();
+  expect(body).toContain('"type":"error"');
+  expect(body).not.toContain('/private/');
 });

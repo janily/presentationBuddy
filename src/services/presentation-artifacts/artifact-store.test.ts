@@ -43,7 +43,7 @@ describe("presentation artifact store", () => {
     });
 
     expect(artifact.version).toBe(1);
-    expect(getPresentationArtifact("deck-1")).toEqual(artifact);
+    expect(getPresentationArtifact("deck-1")).toEqual({ version: 1, createdAt: artifact.createdAt });
   });
 
   it("publishes a revision only when its base version is current", () => {
@@ -103,7 +103,21 @@ describe("presentation artifact store", () => {
       htmlUrl: "/api/preview/stale",
     })).toThrow(/version conflict/i);
 
-    expect(getPresentationArtifact("deck-1")?.html).toContain("v1");
+    expect(getPresentationArtifact("deck-1")?.version).toBe(1);
     expect(hasPresentationArtifactVersionConflict("deck-1", 0)).toBe(true);
   });
+});
+
+it("retains version and source IDs without caching the deck or the brief contents", () => {
+  const sourceIds = ["source-1"];
+  savePresentationArtifact({
+    operation: { operationId: "op", deckId: "large", baseVersion: 0, targetVersion: 1 },
+    brief: { ...brief, sourceIds }, approvedOutline: outline, html: "x".repeat(1_000_000),
+  });
+  sourceIds.push("late");
+  const cached = getPresentationArtifact("large");
+  expect(cached?.sourceIds).toEqual(["source-1"]);
+  expect(cached).not.toHaveProperty("html");
+  expect(cached).not.toHaveProperty("brief");
+  expect(cached).not.toHaveProperty("approvedOutline");
 });

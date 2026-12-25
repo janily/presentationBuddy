@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { vi, beforeEach, describe, expect, it } from "vitest";
 import type { AgentActionProposal } from "@/src/types/agent-chat";
 import {
   beginProposalExecution,
@@ -113,4 +113,21 @@ describe("agent proposal store", () => {
     expect(() => markProposalConsumed("proposal-1", firstExecution.executionId)).toThrow(/publishing workflow/i);
     expect(markProposalConsumed("proposal-1", retriedExecution.executionId).status).toBe("consumed");
   });
+});
+
+it("supersedes only a pending proposal for the same deck and expires old records", () => {
+  resetAgentProposalStore();
+  vi.useFakeTimers();
+  try {
+    saveAgentProposal(proposal);
+    saveAgentProposal({ ...proposal, proposalId: "other", deckId: "deck-2" });
+    saveAgentProposal({ ...proposal, proposalId: "new" });
+    expect(getAgentProposal(proposal.proposalId)?.status).toBe("superseded");
+    expect(getAgentProposal("other")?.status).toBe("pending");
+    expect(getAgentProposal("new")?.status).toBe("pending");
+    vi.advanceTimersByTime(24 * 60 * 60 * 1000);
+    expect(getAgentProposal("new")).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
 });
