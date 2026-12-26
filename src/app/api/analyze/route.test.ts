@@ -85,3 +85,29 @@ it("requires a new outline review when a revision adds source materials", async 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it("returns 400 for malformed JSON before any workflow is created", async () => {
+  const response = await POST(new NextRequest("http://localhost/api/analyze", { method: "POST", body: "{" }));
+  expect(response.status).toBe(400);
+  expect(createRun).not.toHaveBeenCalled();
+});
+
+it("cancels an active workflow when the client disconnects, but leaves completed runs alone", async () => {
+  for (const active of [true, false]) {
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    const abort = new AbortController();
+    createRun.mockResolvedValueOnce({
+      runId: "run-cancel",
+      cancel,
+      stream: () => ({ fullStream: new ReadableStream({ start(c) { if (!active) c.close(); } }) }),
+    });
+    const response = await POST(new NextRequest("http://localhost/api/analyze", {
+      method: "POST", signal: abort.signal, body: JSON.stringify({ topic: "Review" }),
+    }));
+    expect(response.headers.get("Cache-Control")).toContain("no-store");
+    if (active) abort.abort();
+    await response.text();
+    if (!active) abort.abort();
+    expect(cancel).toHaveBeenCalledTimes(active ? 1 : 0);
+  }
+});

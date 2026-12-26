@@ -5,28 +5,8 @@ import "./globals.css";
 const fraunces = localFont({
   src: [
     {
-      path: "./fonts/fraunces-latin-300-normal.woff2",
-      weight: "300",
-      style: "normal",
-    },
-    {
-      path: "./fonts/fraunces-latin-400-normal.woff2",
-      weight: "400",
-      style: "normal",
-    },
-    {
-      path: "./fonts/fraunces-latin-500-normal.woff2",
-      weight: "500",
-      style: "normal",
-    },
-    {
       path: "./fonts/fraunces-latin-600-normal.woff2",
       weight: "600",
-      style: "normal",
-    },
-    {
-      path: "./fonts/fraunces-latin-700-normal.woff2",
-      weight: "700",
       style: "normal",
     },
   ],
@@ -37,18 +17,8 @@ const fraunces = localFont({
 const commissioner = localFont({
   src: [
     {
-      path: "./fonts/commissioner-latin-300-normal.woff2",
-      weight: "300",
-      style: "normal",
-    },
-    {
       path: "./fonts/commissioner-latin-400-normal.woff2",
       weight: "400",
-      style: "normal",
-    },
-    {
-      path: "./fonts/commissioner-latin-500-normal.woff2",
-      weight: "500",
       style: "normal",
     },
     {
@@ -63,7 +33,7 @@ const commissioner = localFont({
 
 export const metadata: Metadata = {
   title: "Presentation Buddy",
-  description: "AI-assisted outline review and HTML presentation generation",
+  description: "从想法到演示文稿。选择视觉风格，编辑大纲，生成可独立播放的 HTML 演示文稿。",
 };
 
 export default function RootLayout({
@@ -75,7 +45,7 @@ export default function RootLayout({
     // Browser extensions can add attributes to the document root before React
     // hydrates it. Limit the escape hatch to these two static shell elements so
     // hydration mismatches inside the application are still reported.
-    <html lang="en" suppressHydrationWarning>
+    <html lang="zh-CN" suppressHydrationWarning>
       <body
         suppressHydrationWarning
         className={`${fraunces.variable} ${commissioner.variable} antialiased`}

@@ -93,16 +93,24 @@ export const toApprovedOutline = (
     .filter((item) => item.selected)
     .map((item, index) => {
       const notesWereEdited = item.originalNotes !== undefined && item.notes !== item.originalNotes;
-      const baseKeyPoints = item.keyPoints?.length ? [...item.keyPoints] : [item.notes].filter(Boolean);
+      const baseKeyPoints = (item.keyPoints ?? [item.notes]).map(point => point.trim()).filter(Boolean);
       const keyPoints = notesWereEdited && item.notes ? [...baseKeyPoints, `User notes: ${item.notes}`] : baseKeyPoints;
 
       return {
         pageNumber: index + 1,
-        title: item.title,
-        purpose: item.purpose || item.notes,
+        title: item.title.trim(),
+        purpose: item.purpose?.trim() || (notesWereEdited ? item.notes : ""),
         keyPoints,
         designSuggestion:
           item.designSuggestion || baseOutline.designGuidance.join(" ") || "Use a polished, readable slide layout.",
       };
     }),
 });
+
+export function moveSlide(items: SlideOutlineItem[], index: number, direction: -1 | 1) {
+  const next = index + direction;
+  if (!items[index] || !items[next]) return items;
+  const reordered = [...items];
+  [reordered[next], reordered[index]] = [items[index], items[next]];
+  return reordered;
+}

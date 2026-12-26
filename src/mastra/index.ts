@@ -22,9 +22,10 @@ function createMastra() {
       frontendSlidesStyleDiscoveryWorkflow,
     },
 
+    telemetry: { enabled: false },
     observability: {
-      // Enables DefaultExporter and CloudExporter for AI tracing
-      default: { enabled: true },
+      // Traces may contain uploaded material and prompts. Opt in explicitly.
+      default: { enabled: process.env.MASTRA_TRACING === "1" },
     },
 
     storage: new LibSQLStore({

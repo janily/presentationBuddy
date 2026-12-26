@@ -185,3 +185,21 @@ describe("buildFrontendSlidesMastraPrompt", () => {
     expect(prompt).toContain("frontend-slides/SKILL.md");
   });
 });
+
+it("shares the whole skill prefix between presentations and the original prompt on retry", () => {
+  const context = {
+    skill: "rules", htmlTemplate: "template", viewportBaseCss: "viewport", animationPatterns: "motion",
+    stylePresets: "presets-end",
+  };
+  const input = {
+    title: "Demo", narrativeGoal: "Goal", style: "Swiss Modern", designGuidance: [],
+    slides: [{ title: "One", content: "Intro", layout: "title" as const }],
+  };
+  const prompt = buildFrontendSlidesMastraPrompt(input, context);
+  const second = buildFrontendSlidesMastraPrompt({ ...input, title: "Another presentation" }, context);
+  const prefix = prompt.slice(0, prompt.indexOf("Presentation title:"));
+  expect(prefix).toContain("presets-end");
+  expect(second.startsWith(prefix)).toBe(true);
+  expect(buildFrontendSlidesRepairPrompt(input, context, "failure").startsWith(prompt)).toBe(true);
+  expect(prompt).toContain("sandbox without localStorage, sessionStorage");
+});

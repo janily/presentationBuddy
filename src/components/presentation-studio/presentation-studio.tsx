@@ -14,11 +14,11 @@ import type {
 } from "@/src/types/presentation-workflow";
 import AgentPanel, { type AgentMessage } from "./agent-panel";
 import { getQuickActionDefinition, type AgentQuickActionChoice, type AgentQuickCommand } from "./agent-quick-actions";
-import { appendCompletionMessage } from "./agent-message-model";
+import { appendCompletionMessage, recentTextHistory } from "./agent-message-model";
 import { dispatchAgentChatUIChunk, type AgentChatStreamCallbacks } from "./agent-chat-ui-stream";
 import { applyReasoningEvent, stopStreamingAssistantMessage } from "./agent-message-stream-state";
 import { requestsCancelledGenerationRetry } from "./cancelled-generation-retry";
-import { discoverFrontendSlideStyles, listFrontendSlideStyles, type FrontendSlidesStylePreview, type FrontendSlidesStyleSpec } from "@/src/services/frontend-slides/style-catalog";
+import type { FrontendSlidesStylePreview, FrontendSlidesStyleSpec } from "@/src/services/frontend-slides/style-catalog";
 import { applyPaletteRevision } from "@/src/services/frontend-slides/palette-revision";
 import { buildFullDeckStyleRevision, isStructureChangingRevision } from "./revision-routing";
 import { removeOutlineVisualDirections } from "@/src/utils/presentation-outline-style";
@@ -64,7 +64,7 @@ const getErrorMessage = (error: Error | undefined, fallback: string) => {
   return error.message;
 };
 
-const makeId = () => `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+const makeId = () => crypto.randomUUID();
 
 function persistCancelledProposal(proposal: AgentActionProposal) {
   if (!proposal.executionId) return;
@@ -76,7 +76,8 @@ function persistCancelledProposal(proposal: AgentActionProposal) {
       status: "cancelled",
       executionId: proposal.executionId,
     }),
-  });
+    keepalive: true,
+  }).catch(() => { /* The next resume rotates the execution ID. */ });
 }
 
 async function persistResumedProposal(proposalId: string, operation: ArtifactOperation) {
@@ -111,17 +112,6 @@ function toPreviewStep(phase: StudioPhase): PreviewPaneStep {
     default:
       return "brief";
   }
-}
-
-function textHistory(messages: AgentMessage[]) {
-  return messages
-    .filter((message): message is Extract<AgentMessage, { role: "assistant" | "user" }> => {
-      return (message.role === "assistant" || message.role === "user")
-        && (message.kind === undefined || message.kind === "text")
-        && !message.isStreaming
-        && message.content.trim().length > 0;
-    })
-    .map(({ role, content }) => ({ role, content }));
 }
 
 function toBriefData(brief: PresentationBrief, artifact?: ArtifactOperation): PresentationBriefData {
@@ -187,12 +177,11 @@ export default function PresentationStudio() {
   const [selectedStyle, setSelectedStyle] = useState<FrontendSlidesStyleSpec | null>(null);
   const [styleDiscoveryBrief, setStyleDiscoveryBrief] = useState<AgentBriefData | null>(null);
   const [isDiscoveringStyles, setIsDiscoveringStyles] = useState(false);
-  const [shownStyleIds, setShownStyleIds] = useState<string[]>([]);
-  const [styleBatch, setStyleBatch] = useState(0);
-  const [remainingStyleCount, setRemainingStyleCount] = useState(0);
   const agentChatAbortRef = useRef<AbortController | null>(null);
   const agentReplyingRef = useRef(false);
-  const deckIdRef = useRef(`deck-${makeId()}`);
+  const [deckId, setDeckId] = useState(() => `deck-${makeId()}`);
+  const styleRequest = useRef(0);
+  const retrying = useRef(false);
   const publishedArtifactKeyRef = useRef<string | null>(null);
   const phaseRef = useRef<StudioPhase>("briefing");
   const activeArtifactRef = useRef(activeArtifact);
@@ -206,10 +195,16 @@ export default function PresentationStudio() {
     return getCompleteOutline(workflowOutline) ?? (brief ? emptyOutline(brief) : null);
   }, [brief, workflowOutline]);
 
+  const [outlineDraft, setOutlineDraft] = useState<{
+    runId: string;
+    slides: ReturnType<typeof toSlideItem>[];
+  } | null>(null);
+  const edited = outlineDraft !== null && outlineDraft.runId === activeRunId;
   const outline = useMemo(() => {
+    if (edited) return outlineDraft.slides;
     if (baseOutline?.slides?.length) return baseOutline.slides.map(toSlideItem);
     return Array.isArray(workflowOutline?.slides) ? workflowOutline.slides.map(toStreamingSlideItem) : [];
-  }, [baseOutline, workflowOutline]);
+  }, [baseOutline, edited, outlineDraft, workflowOutline]);
 
   const selectedSlides = useMemo(() => outline.filter((item) => item.selected), [outline]);
   const activeHtmlGenerationStepData = useMemo<HtmlGenerationStepData | undefined>(() => {
@@ -333,26 +328,33 @@ export default function PresentationStudio() {
   const phase = phaseState.phase;
   phaseRef.current = phase;
   const previewStep = phase === "error" && activeArtifact ? "preview" : toPreviewStep(phase);
-  const generateDisabledReason = !activeRunId ? (approvalError ?? "正在等待工作流会话 ID 后才能生成 HTML。") : approvalError;
+  const generateDisabledReason = !activeRunId ? "正在等待大纲生成完成…" : approvalError
+    ?? (selectedSlides.some(slide => !slide.title.trim()) ? "请填写所有页面的标题。" : null);
+  const busy = isAgentReplying || materialsBusy;
+  const reviewReady = canApproveOutline && selectedSlides.length > 0 && !generateDisabledReason && !busy;
 
   useEffect(() => {
     if (htmlGenerationStep?.data?.status !== "in-progress") return;
 
-    const lastUpdatedAt = htmlGenerationStep.data.lastUpdatedAt ?? Date.now();
     const timeout = window.setTimeout(() => {
-      if (Date.now() - lastUpdatedAt >= 240_000) {
-        stop();
-        setHtmlWatchdogError("生成长时间没有进展，请重试，或减少页数后再试。");
-      }
+      stop();
+      setHtmlWatchdogError("生成长时间没有进展，请重试，或减少页数后再试。");
     }, 240_000);
 
     return () => window.clearTimeout(timeout);
   }, [htmlGenerationStep?.data?.lastUpdatedAt, htmlGenerationStep?.data?.status, stop]);
 
+  const closeStyleLibrary = useCallback(() => {
+    styleRequest.current++;
+    setStylePreviews([]);
+    setIsDiscoveringStyles(false);
+  }, []);
+
   const beginRevision = useCallback((revision: RevisionSpec, proposal?: AgentActionProposal) => {
     const baselineOutline = activeArtifact?.outline ?? baseOutline;
     const baselineBrief = activeArtifact?.brief ?? brief;
     if (!baselineOutline || !baselineBrief || revision.requiresOutlineReview) return false;
+    closeStyleLibrary();
     const revisionOutline = revision.kind === "style"
       ? removeOutlineVisualDirections(baselineOutline)
       : baselineOutline;
@@ -360,7 +362,7 @@ export default function PresentationStudio() {
     const baseVersion = activeArtifact?.version ?? activeHtmlGenerationStepData?.artifact?.version ?? 0;
     const operation: ArtifactOperation = {
       operationId: `operation-${makeId()}`,
-      deckId: activeArtifact?.deckId ?? activeHtmlGenerationStepData?.artifact?.deckId ?? deckIdRef.current,
+      deckId: activeArtifact?.deckId ?? activeHtmlGenerationStepData?.artifact?.deckId ?? deckId,
       baseVersion,
       targetVersion: baseVersion + 1,
       proposalId: proposal?.proposalId,
@@ -394,10 +396,11 @@ export default function PresentationStudio() {
       artifact: operation,
     });
     return true;
-  }, [activeArtifact, activeHtmlGenerationStepData?.artifact?.deckId, activeHtmlGenerationStepData?.artifact?.version, baseOutline, brief, sendRevision, materialSourceIds]);
+  }, [closeStyleLibrary, activeArtifact, deckId, activeHtmlGenerationStepData?.artifact?.deckId, activeHtmlGenerationStepData?.artifact?.version, baseOutline, brief, sendRevision, materialSourceIds]);
 
   const beginStructureRevision = useCallback((proposal: AgentActionProposal) => {
     if (!activeArtifact) return false;
+    closeStyleLibrary();
 
     const operation: ArtifactOperation = {
       operationId: `operation-${makeId()}`,
@@ -449,7 +452,7 @@ export default function PresentationStudio() {
       artifact: operation,
     });
     return true;
-  }, [activeArtifact, sendRevision, materialSourceIds]);
+  }, [closeStyleLibrary, activeArtifact, sendRevision, materialSourceIds]);
 
   const executeProposal = useCallback((proposal: AgentActionProposal) => {
     const revision = buildRevisionFromProposal(proposal);
@@ -464,8 +467,8 @@ export default function PresentationStudio() {
   }, [beginRevision, beginStructureRevision]);
 
   const startGenerationFromBrief = useCallback((agentBrief: AgentBriefData, revisionMessage?: string) => {
-    setStylePreviews([]);
-    setIsDiscoveringStyles(false);
+    closeStyleLibrary();
+    setOutlineDraft(null);
     const nextBrief: PresentationBrief = {
       sourceIds: [...materialSourceIds.current],
       topic: agentBrief.topic,
@@ -481,7 +484,7 @@ export default function PresentationStudio() {
 
     setLastCancelledArtifact(null);
 
-    if (activeArtifact && baseOutline) {
+    if (activeArtifact) {
       if (
         materialSourceIds.current.some(id => !activeArtifact.brief.sourceIds?.includes(id))
         || nextBrief.slideCount !== activeArtifact.outline.slides.length
@@ -514,7 +517,7 @@ export default function PresentationStudio() {
 
     const operation: ArtifactOperation = {
       operationId: `operation-${makeId()}`,
-      deckId: deckIdRef.current,
+      deckId: deckId,
       baseVersion: 0,
       targetVersion: 1,
     };
@@ -530,84 +533,42 @@ export default function PresentationStudio() {
     sendAgentRequest(nextBrief.requirements || nextBrief.topic, {
       ...toBriefData(nextBrief, operation),
     });
-  }, [activeArtifact, baseOutline, beginRevision, selectedStyle, sendAgentRequest, styleDiscoveryBrief, materialSourceIds]);
+  }, [closeStyleLibrary, activeArtifact, deckId, beginRevision, selectedStyle, sendAgentRequest, styleDiscoveryBrief, materialSourceIds]);
 
-  // Kept temporarily for direct endpoint diagnostics; interactive discovery uses local assets below.
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  const discoverStylesViaApi = useCallback(async (agentBrief: AgentBriefData) => {
-    setStyleDiscoveryBrief(agentBrief);
-    setSelectedStyle(null);
+  const discoverStyles = useCallback(async (agentBrief: AgentBriefData, mode: "initial" | "more" = "initial") => {
+    const request = ++styleRequest.current;
     setIsDiscoveringStyles(true);
-    setStylePreviews([]);
-    try {
-      const response = await fetch("/api/style-discovery", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          topic: agentBrief.topic,
-          audience: agentBrief.audience,
-          purpose: agentBrief.purpose ?? "teaching-tutorial",
-          density: agentBrief.density ?? "speaker-led",
-        }),
-      });
-      const data = await response.json() as { previews?: FrontendSlidesStylePreview[]; error?: string };
-      if (!response.ok || !data.previews) throw new Error(data.error ?? "无法生成风格预览");
-      setStylePreviews(data.previews);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setChatMessages((current) => [...current, { id: makeId(), role: "assistant", kind: "text", content: `frontend-slides 风格预览生成失败：${message}` }]);
-    } finally {
-      setIsDiscoveringStyles(false);
-    }
-  }, []);
-
-  const discoverStyles = useCallback((agentBrief: AgentBriefData, mode: "initial" | "more" = "initial") => {
-    setStyleDiscoveryBrief(agentBrief);
-    setSelectedStyle(null);
+    const catalog = await import("./style-recommendations").catch(() => null);
+    if (request !== styleRequest.current) return;
     setIsDiscoveringStyles(false);
-    const excludedIds = mode === "more" ? shownStyleIds : [];
-    const previews = discoverFrontendSlideStyles({
-      topic: agentBrief.topic,
-      audience: agentBrief.audience,
-      purpose: agentBrief.purpose ?? "teaching-tutorial",
-      density: agentBrief.density ?? "speaker-led",
-    }, undefined, { excludeIds: excludedIds });
-    const nextShownIds = mode === "more"
-      ? [...new Set([...shownStyleIds, ...previews.map((preview) => preview.style.id)])]
-      : previews.map((preview) => preview.style.id);
-
-    setStylePreviews(previews);
-    setShownStyleIds(nextShownIds);
-    setStyleBatch(mode === "more" ? (current) => current + 1 : 1);
-    setRemainingStyleCount(Math.max(0, listFrontendSlideStyles().length - nextShownIds.length));
-  }, [shownStyleIds]);
-
-  const discoverMoreStyles = useCallback(() => {
-    if (!styleDiscoveryBrief || remainingStyleCount === 0) return;
-    discoverStyles(styleDiscoveryBrief, "more");
-  }, [discoverStyles, remainingStyleCount, styleDiscoveryBrief]);
-
-  const handleSelectStyle = useCallback((style: FrontendSlidesStyleSpec) => {
-    setSelectedStyle(style);
-    setChatMessages((current) => [
-      ...current,
-      { id: makeId(), role: "user", kind: "text", content: `选择 frontend-slides 风格：${style.name}` },
-      { id: makeId(), role: "assistant", kind: "text", content: `已选择「${style.name}」。我会保持它的字体、配色、布局语法和标志性元素贯穿整份演示文稿。回复“确认生成”后开始。` },
-    ]);
-  }, []);
+    if (!catalog) {
+      setChatMessages(current => [...current, { id: makeId(), role: "assistant", content: "风格加载失败，请重试。" }]);
+      return;
+    }
+    if (activeArtifact && !stylePreviews.length) {
+      setSelectedStyle(activeArtifact.brief.styleSpec ?? null);
+    }
+    setStyleDiscoveryBrief(agentBrief);
+    setStylePreviews(catalog.recommendStyles(agentBrief, mode === "more" ? stylePreviews[0]?.style.id : undefined));
+  }, [activeArtifact, stylePreviews]);
 
   const sendToAgentChat = useCallback(async (
     history: AgentMessage[],
     hasGeneratedDeck: boolean,
     isGenerating: boolean,
     callbacks: AgentChatStreamCallbacks,
+    confirmProposalId?: string,
   ) => {
     const operationId = `operation-${makeId()}`;
     const transport = new DefaultChatTransport<AgentChatUIMessage>({
       api: "/api/agent-chat",
       prepareSendMessagesRequest: () => ({
-        body: {
-          messages: textHistory(history),
+        body: confirmProposalId && activeArtifact ? {
+          confirmProposalId,
+          deckId: activeArtifact.deckId,
+          version: activeArtifact.version,
+        } : {
+          messages: recentTextHistory(history),
           sourceIds: materialSourceIds.current,
           hasGeneratedDeck,
           hasSelectedStyle: Boolean(selectedStyle ?? activeArtifact?.brief.styleSpec),
@@ -638,6 +599,7 @@ export default function PresentationStudio() {
     while (true) {
       const { done, value: chunk } = await reader.read();
       if (done) break;
+      callbacks.signal.throwIfAborted();
       const dispatchResult = dispatchAgentChatUIChunk(chunk as AgentChatUIChunk, callbacks);
       if (dispatchResult.result) streamState.result = dispatchResult.result;
       if (dispatchResult.error) streamState.error = dispatchResult.error;
@@ -649,16 +611,60 @@ export default function PresentationStudio() {
     return streamState.result;
   }, [activeArtifact, brief, pendingProposal, selectedStyle, workflowError, materialSourceIds]);
 
+  // A failed/suspended run cannot always be resumed. Rebuild the exact
+  // request from the last approved data, never from an empty outline.
+  const retryOperation = useCallback(async (artifact: PendingArtifact) => {
+    if (retrying.current) return;
+    retrying.current = true;
+    const session = styleRequest.current;
+    try {
+      let operation = { ...artifact.operation, operationId: `operation-${makeId()}` };
+      if (operation.proposalId) {
+        const resumed = await persistResumedProposal(operation.proposalId, operation);
+        if (styleRequest.current !== session) return;
+        operation = { ...operation, executionId: resumed.executionId };
+        setPendingProposal(resumed);
+      }
+      clearError();
+      setHtmlWatchdogError(null);
+      setLastCancelledArtifact(null);
+      const approved = artifact.outline.slides.length ? artifact.outline : null;
+      const revision = approved && artifact.mode === "generation"
+        ? { kind: "content" as const, instruction: "Render the approved outline exactly as provided.", requiresOutlineReview: false }
+        : artifact.revision;
+      const baseline = approved ?? activeArtifact?.outline;
+      setPendingArtifact({ ...artifact, operation });
+      if (revision && baseline) {
+        sendRevision({
+          presentationBrief: toBriefData(artifact.brief),
+          approvedOutline: baseline,
+          revision,
+          artifact: operation,
+        });
+      } else {
+        sendAgentRequest(artifact.brief.requirements || artifact.brief.topic, toBriefData(artifact.brief, operation));
+      }
+    } catch (error) {
+      if (styleRequest.current !== session) return;
+      setChatMessages(current => [...current, {
+        id: makeId(), role: "assistant", kind: "text", streamState: "error",
+        content: error instanceof Error ? error.message : "恢复执行失败，请重新确认方案。",
+      }]);
+    } finally {
+      retrying.current = false;
+    }
+  }, [activeArtifact, clearError, sendAgentRequest, sendRevision]);
+
   const handleAgentSend = useCallback(async (
     message: string,
-    options: { force?: boolean; replay?: boolean; attachments?: MaterialAttachment[] } = {},
+    options: { confirmProposalId?: string; force?: boolean; replay?: boolean; attachments?: MaterialAttachment[] } = {},
   ) => {
-    if (agentReplyingRef.current && !options.force) return;
+    if ((agentReplyingRef.current || retrying.current) && !options.force) return;
 
     const userMessage: AgentMessage = { id: makeId(), role: "user", kind: "text", content: message, attachments: options.attachments };
 
     if (phaseRef.current === "generating" && !options.force) {
-      setQueuedGenerationMessage(message);
+      setQueuedGenerationMessage(previous => previous ? `${previous}\n${message}` : message);
       setChatMessages((current) => [
         ...current,
         userMessage,
@@ -667,7 +673,9 @@ export default function PresentationStudio() {
       return;
     }
 
-    const proposalResolution = resolveProposalConfirmation(
+    const proposalResolution = options.confirmProposalId && pendingProposal?.proposalId === options.confirmProposalId
+      ? { kind: "execute" as const, proposal: pendingProposal }
+      : resolveProposalConfirmation(
       message,
       pendingProposal,
       activeArtifact ? { deckId: activeArtifact.deckId, version: activeArtifact.version } : null,
@@ -693,64 +701,8 @@ export default function PresentationStudio() {
       setPendingProposal((current) => current ? { ...current, status: "superseded" } : null);
     }
     if (lastCancelledArtifact && requestsCancelledGenerationRetry(message)) {
-      let operation: ArtifactOperation = {
-        ...lastCancelledArtifact.operation,
-        operationId: `operation-${makeId()}`,
-      };
-      let resumedArtifact: PendingArtifact = { ...lastCancelledArtifact, operation };
-
-      setLastCancelledArtifact(null);
-      setHtmlWatchdogError(null);
-      setPendingArtifact(resumedArtifact);
-      setPendingProposal((current) => current ? { ...current, status: "executing" } : null);
-      setChatMessages((current) => [
-        ...current,
-        userMessage,
-        {
-          id: makeId(),
-          role: "assistant",
-          kind: "text",
-          content: "好的，继续执行刚才已确认的调整，不会重新修改方向。正在恢复生成……",
-        },
-      ]);
-
-      try {
-        if (pendingProposal?.proposalId) {
-          const resumedProposal = await persistResumedProposal(pendingProposal.proposalId, operation);
-          operation = { ...operation, executionId: resumedProposal.executionId };
-          resumedArtifact = { ...resumedArtifact, operation };
-          setPendingArtifact(resumedArtifact);
-          setPendingProposal(resumedProposal);
-        }
-
-        if (resumedArtifact.revision) {
-          sendRevision({
-            presentationBrief: toBriefData(resumedArtifact.brief),
-            approvedOutline: resumedArtifact.outline,
-            revision: resumedArtifact.revision,
-            artifact: operation,
-          });
-          return;
-        }
-
-        sendAgentRequest(
-          resumedArtifact.brief.requirements || resumedArtifact.brief.topic,
-          toBriefData(resumedArtifact.brief, operation),
-        );
-      } catch (error) {
-        setPendingArtifact(null);
-        setPendingProposal((current) => current ? { ...current, status: "cancelled" } : null);
-        setChatMessages((current) => [
-          ...current,
-          {
-            id: makeId(),
-            role: "assistant",
-            kind: "text",
-            content: error instanceof Error ? error.message : "恢复执行失败，请重新确认方案。",
-            streamState: "error",
-          },
-        ]);
-      }
+      setChatMessages(current => [...current, userMessage]);
+      await retryOperation(lastCancelledArtifact);
       return;
     }
 
@@ -772,7 +724,7 @@ export default function PresentationStudio() {
       setConfirmingProposalId(proposalResolution.proposal.proposalId);
     }
 
-    const lastHistoryMessage = textHistory(chatMessages).at(-1);
+    const lastHistoryMessage = recentTextHistory(chatMessages).at(-1);
     const shouldAppendUserMessage = !options.replay
       || shouldAppendReplayMessage(lastHistoryMessage, message);
     const history = shouldAppendUserMessage ? [...chatMessages, userMessage] : chatMessages;
@@ -838,9 +790,10 @@ export default function PresentationStudio() {
           },
           onDecision: (payload) => updateAssistantMessage(() => payload.reply ?? "", false),
         },
+        options.confirmProposalId,
       );
 
-      updateAssistantMessage(() => data.reply!, false);
+      if (abortController.signal.aborted) return;
 
       const currentArtifact = activeArtifactRef.current;
       const currentArtifactKey = currentArtifact
@@ -854,7 +807,7 @@ export default function PresentationStudio() {
         || actionBecameStale
         || shouldDeferAgentAction(phaseRef.current, data)
       ) {
-        setQueuedGenerationMessage(message);
+        setQueuedGenerationMessage(previous => previous ? `${previous}\n${message}` : message);
         setChatMessages((current) => [
           ...current,
           { id: makeId(), role: "system", kind: "generation-request", message, queued: true },
@@ -873,8 +826,8 @@ export default function PresentationStudio() {
       } else if (data.nextAction === "discover-styles" && data.brief) {
         await discoverStyles(data.brief);
       } else if (data.nextAction === "more-styles") {
-        const discoveryBrief = data.brief ?? styleDiscoveryBrief;
-        if (discoveryBrief) discoverStyles(discoveryBrief, "more");
+        const discoveryBrief = data.brief ?? styleDiscoveryBrief ?? (activeArtifact && toBriefData(activeArtifact.brief));
+        if (discoveryBrief) await discoverStyles(discoveryBrief, "more");
       }
     } catch (error) {
       if (abortController.signal.aborted) return;
@@ -904,26 +857,17 @@ export default function PresentationStudio() {
         setAgentProgressMessage(null);
       }
     }
-  }, [activeArtifact, chatMessages, discoverStyles, executeProposal, generatedHtml, lastCancelledArtifact, pendingProposal, resetWorkflow, sendAgentRequest, sendRevision, sendToAgentChat, startGenerationFromBrief, styleDiscoveryBrief]);
+  }, [activeArtifact, chatMessages, discoverStyles, executeProposal, generatedHtml, lastCancelledArtifact, pendingProposal, resetWorkflow, retryOperation, sendToAgentChat, startGenerationFromBrief, styleDiscoveryBrief]);
 
   const handleExecuteProposal = useCallback((proposalId: string) => {
-    if (!pendingProposal || pendingProposal.proposalId !== proposalId) return;
-    void handleAgentSend("按此方案执行");
+    if (phaseRef.current !== "previewing" || !pendingProposal || pendingProposal.proposalId !== proposalId) return;
+    void handleAgentSend("按此方案执行", { confirmProposalId: proposalId });
   }, [handleAgentSend, pendingProposal]);
 
   const handleQuickAction = useCallback((command: AgentQuickCommand) => {
     if (phase === "generating" || agentReplyingRef.current || isAgentReplying) return;
     if (command === "change-style" && (activeArtifact?.brief ?? brief)) {
-      const source = activeArtifact?.brief ?? brief!;
-      void discoverStyles({
-        topic: source.topic,
-        audience: source.audience,
-        pageCount: source.slideCount,
-        style: source.style,
-        requirements: source.requirements,
-        purpose: source.purpose,
-        density: source.density,
-      });
+      void discoverStyles(toBriefData(activeArtifact?.brief ?? brief!));
       return;
     }
     const action = getQuickActionDefinition(command);
@@ -936,7 +880,7 @@ export default function PresentationStudio() {
   }, [activeArtifact?.brief, brief, discoverStyles, isAgentReplying, phase]);
 
   const handleApplyRevision = useCallback((choice: AgentQuickActionChoice) => {
-    if (phase === "generating") return;
+    if (phase !== "previewing" || agentReplyingRef.current) return;
 
     const started = beginRevision(choice.revision);
     setChatMessages((current) => [
@@ -969,7 +913,8 @@ export default function PresentationStudio() {
       return;
     }
 
-    if (phase === "generating") {
+    if (phase === "generating" || phase === "outlining") {
+      setQueuedGenerationMessage(null);
       if (pendingProposal?.status === "executing") {
         persistCancelledProposal(pendingProposal);
         setPendingProposal({ ...pendingProposal, status: "cancelled" });
@@ -1007,7 +952,7 @@ export default function PresentationStudio() {
       : baseOutline;
     if (completedBrief && completedOutline) {
       setActiveArtifact({
-        deckId: data.artifact?.deckId ?? deckIdRef.current,
+        deckId: data.artifact?.deckId ?? deckId,
         version: data.artifact?.version ?? activeArtifact?.version ?? 1,
         html: data.html,
         htmlUrl: data.htmlUrl,
@@ -1028,13 +973,21 @@ export default function PresentationStudio() {
       generator: data.generator,
       regenerationReason: data.regenerationReason,
     }));
-  }, [activeArtifact?.version, baseOutline, brief, htmlGenerationStep?.data, outline.length, pendingArtifact, selectedSlides.length]);
+  }, [activeArtifact?.version, baseOutline, brief, deckId, htmlGenerationStep?.data, outline.length, pendingArtifact, selectedSlides.length]);
 
   const handleGenerate = useCallback(() => {
-    if (!baseOutline || selectedSlides.length === 0 || !canApproveOutline) return;
+    if (!baseOutline || !reviewReady) return;
+    const approved = toApprovedOutline(baseOutline, outline);
+    // Capture exactly what was approved, including edits and exclusions.
+    // Later revisions and retries must never fall back to the model draft.
+    setPendingArtifact(current => current && ({
+      ...current,
+      outline: approved,
+      brief: { ...current.brief, slideCount: approved.slides.length },
+    }));
     setHtmlWatchdogError(null);
-    approveOutline(toApprovedOutline(baseOutline, outline));
-  }, [approveOutline, baseOutline, canApproveOutline, outline, selectedSlides.length]);
+    approveOutline(approved);
+  }, [approveOutline, baseOutline, outline, reviewReady]);
 
   const handleStartOver = useCallback(() => {
     resetMaterials();
@@ -1053,13 +1006,14 @@ export default function PresentationStudio() {
     setPendingArtifact(null);
     setLastCancelledArtifact(null);
     setPendingProposal(null);
-    setStylePreviews([]);
+    closeStyleLibrary();
     setSelectedStyle(null);
     setStyleDiscoveryBrief(null);
-    setIsDiscoveringStyles(false);
-    deckIdRef.current = `deck-${makeId()}`;
+    setDeckId(`deck-${makeId()}`);
+    setOutlineDraft(null);
+    setConfirmingProposalId(null);
     publishedArtifactKeyRef.current = null;
-  }, [resetWorkflow, resetMaterials]);
+  }, [closeStyleLibrary, resetWorkflow, resetMaterials]);
 
   useEffect(() => {
     return () => {
@@ -1067,59 +1021,10 @@ export default function PresentationStudio() {
     };
   }, []);
 
-  const handleRetry = useCallback(async (kind: StudioErrorSource) => {
-    clearError();
-    setHtmlWatchdogError(null);
-
-    if (kind === "html") {
-      if (pendingArtifact?.revision) {
-        const revision = pendingArtifact.revision;
-        let retryArtifact = pendingArtifact;
-        if (pendingProposal) {
-          const retryOperation = {
-            ...pendingArtifact.operation,
-            operationId: `operation-${makeId()}`,
-          };
-          try {
-            const resumedProposal = await persistResumedProposal(
-              pendingProposal.proposalId,
-              retryOperation,
-            );
-            retryArtifact = {
-              ...pendingArtifact,
-              operation: { ...retryOperation, executionId: resumedProposal.executionId },
-            };
-            setPendingArtifact(retryArtifact);
-            setPendingProposal(resumedProposal);
-          } catch (error) {
-            setChatMessages((current) => [
-              ...current,
-              {
-                id: makeId(),
-                role: "assistant",
-                kind: "text",
-                content: error instanceof Error ? error.message : "恢复执行失败，请重新确认方案。",
-                streamState: "error",
-              },
-            ]);
-            return;
-          }
-        }
-        sendRevision({
-          presentationBrief: toBriefData(retryArtifact.brief),
-          approvedOutline: retryArtifact.outline,
-          revision,
-          artifact: retryArtifact.operation,
-        });
-        return;
-      }
-
-      handleGenerate();
-      return;
-    }
-
-    setBrief(null);
-  }, [clearError, handleGenerate, pendingArtifact, pendingProposal, sendRevision]);
+  const handleRetry = useCallback(() => {
+    if (pendingArtifact) void retryOperation(pendingArtifact);
+    else resetWorkflow();
+  }, [pendingArtifact, resetWorkflow, retryOperation]);
 
   const markGenerationRequestQueued = useCallback((messageId: string) => {
     setChatMessages((current) => current.map((message) => (
@@ -1131,7 +1036,7 @@ export default function PresentationStudio() {
 
   const handleQueueAfterGeneration = useCallback((messageId: string, message: string) => {
     markGenerationRequestQueued(messageId);
-    setQueuedGenerationMessage(message);
+    setQueuedGenerationMessage(previous => previous ? `${previous}\n${message}` : message);
   }, [markGenerationRequestQueued]);
 
   const handleRestartWithMessage = useCallback((messageId: string, message: string) => {
@@ -1146,7 +1051,7 @@ export default function PresentationStudio() {
   }, [handleAgentSend, markGenerationRequestQueued, resetWorkflow, stop]);
 
   useEffect(() => {
-    if (phase !== "previewing" || !activeArtifact || !queuedGenerationMessage) return;
+    if (phase !== "previewing" || pendingArtifact || !activeArtifact || !queuedGenerationMessage) return;
 
     const message = queuedGenerationMessage;
     const timeout = window.setTimeout(() => {
@@ -1155,7 +1060,7 @@ export default function PresentationStudio() {
     }, 0);
 
     return () => window.clearTimeout(timeout);
-  }, [activeArtifact, handleAgentSend, phase, queuedGenerationMessage]);
+  }, [activeArtifact, handleAgentSend, pendingArtifact, phase, queuedGenerationMessage]);
 
   const systemMessages = useMemo<AgentMessage[]>(() => {
     const messages: AgentMessage[] = [];
@@ -1171,7 +1076,7 @@ export default function PresentationStudio() {
       return messages;
     }
 
-    if (shouldShowProposalCard(pendingProposal, confirmingProposalId)) {
+    if (phase === "previewing" && shouldShowProposalCard(pendingProposal, confirmingProposalId)) {
       messages.push({
         id: `proposal-card-${pendingProposal.proposalId}`,
         role: "system",
@@ -1186,14 +1091,14 @@ export default function PresentationStudio() {
         role: "system",
         kind: "outline-review",
         slideCount: selectedSlides.length,
-        canGenerate: selectedSlides.length > 0 && canApproveOutline && !generateDisabledReason,
+        canGenerate: reviewReady,
         disabledReason: generateDisabledReason,
       });
     }
 
     return messages;
   }, [
-    canApproveOutline,
+    reviewReady,
     confirmingProposalId,
     generateDisabledReason,
     outline.length,
@@ -1210,10 +1115,10 @@ export default function PresentationStudio() {
       messages={agentMessages}
       phase={phase}
       materials={materials}
-      isSending={isAgentReplying || materialsBusy}
+      isSending={busy}
       progressMessage={materialsBusy ? "模型正在读取上传资料…" : agentProgressMessage}
       onSend={async (message) => {
-        if (attachmentSending.current) return false;
+        if (attachmentSending.current || retrying.current) return false;
         attachmentSending.current = true;
         try {
           const attachments = await materials.prepare();
@@ -1230,14 +1135,55 @@ export default function PresentationStudio() {
       onRetry={handleRetry}
       onQueueAfterGeneration={handleQueueAfterGeneration}
       onRestartWithMessage={handleRestartWithMessage}
-      onStartOver={handleStartOver}
+      key={deckId}
+      chosenStyle={phase === "briefing" ? selectedStyle?.name : undefined}
     />
   );
 
   return (
     <PresentationWorkspace
-      previewContent={<PresentationPreviewPane currentStep={previewStep} generatedHtml={generatedHtml} outline={outline} outlineGeneration={outlineStep?.data} htmlGeneration={activeHtmlGenerationStepData} preservePreviewDuringGeneration={Boolean(activeArtifact && pendingArtifact)} stylePreviews={stylePreviews} selectedStyleId={selectedStyle?.id} isDiscoveringStyles={isDiscoveringStyles} styleBatch={styleBatch} remainingStyleCount={remainingStyleCount} onSelectStyle={handleSelectStyle} onMoreStyles={discoverMoreStyles} />}
+      key={deckId}
+      phase={phase}
+      styleSession={isDiscoveringStyles ? "loading" : stylePreviews[0]?.style.id}
+      onStartOver={handleStartOver}
       agentContent={agentContent}
+      previewContent={
+        <PresentationPreviewPane
+          currentStep={previewStep}
+          generatedHtml={generatedHtml}
+          outline={outline}
+          outlineGeneration={outlineStep?.data}
+          htmlGeneration={activeHtmlGenerationStepData}
+          preservePreviewDuringGeneration={Boolean(activeArtifact && pendingArtifact)}
+          stylePreviews={stylePreviews}
+          selectedStyleId={selectedStyle?.id}
+          isDiscoveringStyles={isDiscoveringStyles}
+          onPickStyle={setSelectedStyle}
+          busy={busy}
+          onDismissStyle={activeArtifact ? () => {
+            closeStyleLibrary();
+            setSelectedStyle(activeArtifact.brief.styleSpec ?? null);
+          } : undefined}
+          onConfirmStyle={() => {
+            if (!styleDiscoveryBrief || !selectedStyle || busy) return;
+            setChatMessages(current => [
+              ...current,
+              { id: makeId(), role: "user", kind: "text", content: `选择风格：${selectedStyle.name}` },
+            ]);
+            if (activeArtifact) {
+              beginRevision(buildFullDeckStyleRevision(selectedStyle.name, selectedStyle));
+            } else {
+              startGenerationFromBrief(styleDiscoveryBrief);
+            }
+          }}
+          review={phase === "reviewing" && activeRunId ? {
+            edited,
+            canGenerate: reviewReady,
+            generate: handleGenerate,
+            update: slides => setOutlineDraft(slides ? { runId: activeRunId, slides } : null),
+          } : undefined}
+        />
+      }
     />
   );
 }

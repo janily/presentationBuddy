@@ -12,33 +12,36 @@ const { resolveGeneratedSlidesDir, saveHtmlToFile } = await import("./save-html-
 
 describe("saveHtmlToFile", () => {
   const originalCwd = process.cwd;
-  const originalGeneratedSlidesDir = process.env.GENERATED_SLIDES_DIR;
-  const originalVercel = process.env.VERCEL;
 
   beforeEach(() => {
     mkdir.mockReset();
     writeFile.mockReset();
     randomUUID.mockReturnValue("fixed-id");
-    delete process.env.GENERATED_SLIDES_DIR;
-    delete process.env.VERCEL;
+    vi.stubEnv("GENERATED_SLIDES_DIR", undefined);
+    vi.stubEnv("VERCEL", undefined);
     vi.useRealTimers();
   });
 
   afterEach(() => {
     process.cwd = originalCwd;
-    process.env.GENERATED_SLIDES_DIR = originalGeneratedSlidesDir;
-    process.env.VERCEL = originalVercel;
+    vi.unstubAllEnvs();
     vi.useRealTimers();
   });
 
-  it("uses the default filename prefix and returns the public generated-slides URL", async () => {
+  it("keeps generated files outside public and serves them through the preview API", async () => {
     process.cwd = () => "/repo";
 
     const url = await saveHtmlToFile("<html />");
 
-    expect(mkdir).toHaveBeenCalledWith(path.join("/repo", "public", "generated-slides"), { recursive: true });
-    expect(writeFile).toHaveBeenCalledWith(path.join("/repo", "public", "generated-slides", "presentation-fixed-id.html"), "<html />", "utf8");
-    expect(url).toBe("/generated-slides/presentation-fixed-id.html");
+    expect(mkdir).toHaveBeenCalledWith(path.join("/repo", "generated-slides"), { recursive: true, mode: 0o700 });
+    expect(writeFile).toHaveBeenCalledWith(path.join("/repo", "generated-slides", "presentation-fixed-id.html"), "<html />", { mode: 0o600, encoding: "utf8" });
+    expect(url).toBe("/api/preview/presentation-fixed-id.html");
+  });
+
+  it.each(["../outside", "sub/dir", "a\\b", ".hidden", "x?query", "x#hash"])("rejects unsafe prefix %s before writing", async prefix => {
+    await expect(saveHtmlToFile("<html />", { prefix })).rejects.toThrow(/prefix/i);
+    expect(mkdir).not.toHaveBeenCalled();
+    expect(writeFile).not.toHaveBeenCalled();
   });
 
   it("uses a custom filename prefix", async () => {
@@ -46,8 +49,8 @@ describe("saveHtmlToFile", () => {
 
     const url = await saveHtmlToFile("<html />", { prefix: "custom-deck" });
 
-    expect(writeFile).toHaveBeenCalledWith(path.join("/repo", "public", "generated-slides", "custom-deck-fixed-id.html"), "<html />", "utf8");
-    expect(url).toBe("/generated-slides/custom-deck-fixed-id.html");
+    expect(writeFile).toHaveBeenCalledWith(path.join("/repo", "generated-slides", "custom-deck-fixed-id.html"), "<html />", { mode: 0o600, encoding: "utf8" });
+    expect(url).toBe("/api/preview/custom-deck-fixed-id.html");
   });
 
   it("resolves the project root when cwd is inside .mastra output", async () => {
@@ -55,8 +58,8 @@ describe("saveHtmlToFile", () => {
 
     await saveHtmlToFile("<html />");
 
-    expect(mkdir).toHaveBeenCalledWith(path.join("/repo", "public", "generated-slides"), { recursive: true });
-    expect(writeFile).toHaveBeenCalledWith(path.join("/repo", "public", "generated-slides", "presentation-fixed-id.html"), "<html />", "utf8");
+    expect(mkdir).toHaveBeenCalledWith(path.join("/repo", "generated-slides"), { recursive: true, mode: 0o700 });
+    expect(writeFile).toHaveBeenCalledWith(path.join("/repo", "generated-slides", "presentation-fixed-id.html"), "<html />", { mode: 0o600, encoding: "utf8" });
   });
 
   it("uses GENERATED_SLIDES_DIR and returns the preview API URL", async () => {
@@ -64,8 +67,8 @@ describe("saveHtmlToFile", () => {
 
     const url = await saveHtmlToFile("<html />");
 
-    expect(mkdir).toHaveBeenCalledWith(path.join("/data", "generated-slides"), { recursive: true });
-    expect(writeFile).toHaveBeenCalledWith(path.join("/data", "generated-slides", "presentation-fixed-id.html"), "<html />", "utf8");
+    expect(mkdir).toHaveBeenCalledWith(path.join("/data", "generated-slides"), { recursive: true, mode: 0o700 });
+    expect(writeFile).toHaveBeenCalledWith(path.join("/data", "generated-slides", "presentation-fixed-id.html"), "<html />", { mode: 0o600, encoding: "utf8" });
     expect(url).toBe("/api/preview/presentation-fixed-id.html");
   });
 
@@ -74,8 +77,8 @@ describe("saveHtmlToFile", () => {
 
     const url = await saveHtmlToFile("<html />");
 
-    expect(mkdir).toHaveBeenCalledWith(path.join("/tmp", "generated-slides"), { recursive: true });
-    expect(writeFile).toHaveBeenCalledWith(path.join("/tmp", "generated-slides", "presentation-fixed-id.html"), "<html />", "utf8");
+    expect(mkdir).toHaveBeenCalledWith(path.join("/tmp", "generated-slides"), { recursive: true, mode: 0o700 });
+    expect(writeFile).toHaveBeenCalledWith(path.join("/tmp", "generated-slides", "presentation-fixed-id.html"), "<html />", { mode: 0o600, encoding: "utf8" });
     expect(url).toBe("/api/preview/presentation-fixed-id.html");
   });
 
@@ -85,7 +88,6 @@ describe("saveHtmlToFile", () => {
 
     expect(resolveGeneratedSlidesDir()).toEqual({
       dir: path.join("/data", "generated-slides"),
-      servedByStatic: false,
       source: "custom",
     });
   });
@@ -100,7 +102,7 @@ describe("saveHtmlToFile", () => {
     const savePromise = saveHtmlToFile("<html />");
     await vi.advanceTimersByTimeAsync(1_000);
 
-    await expect(savePromise).resolves.toBe("/generated-slides/presentation-fixed-id.html");
+    await expect(savePromise).resolves.toBe("/api/preview/presentation-fixed-id.html");
     expect(writeFile).toHaveBeenCalledTimes(2);
   });
 });

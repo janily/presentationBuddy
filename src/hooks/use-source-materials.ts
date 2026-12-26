@@ -20,6 +20,8 @@ export function useSourceMaterials() {
   const itemsRef = useRef<MaterialItem[]>([]);
   const sourceIds = useRef<string[]>([]);
   const epoch = useRef(0);
+  const preparing = useRef(false);
+  const removing = useRef(new Set<string>());
   const group = useRef('');
   const requests = useRef(new Set<AbortController>());
   const uploadQueue = useRef<Promise<void>>(Promise.resolve());
@@ -38,7 +40,7 @@ export function useSourceMaterials() {
       if (!response.ok) throw await responseError(response);
       const attachment = await response.json() as MaterialAttachment;
       if (generation !== epoch.current) {
-        void fetch(`/api/materials/${attachment.id}`, { method: 'DELETE' }); return;
+        void fetch(`/api/materials/${attachment.id}`, { method: 'DELETE' }).catch(() => {}); return;
       }
       patch(item.key, { attachment, status: 'pending' });
     } catch (reason) {
@@ -77,7 +79,10 @@ export function useSourceMaterials() {
         if (!line.trim()) return;
         const event = JSON.parse(line) as MaterialEvent;
         if (event.type === 'error') throw new Error(event.error);
-        if (event.type === 'complete') complete = true;
+        if (event.type === 'complete') {
+          if (event.attachment.id !== item.attachment?.id) throw new Error('资料读取结果不匹配，请重试');
+          complete = true;
+        }
       };
       try {
         while (true) {
@@ -98,17 +103,23 @@ export function useSourceMaterials() {
   }, [patch]);
   const prepare = useCallback(async (): Promise<MaterialAttachment[] | null> => {
     const generation = epoch.current;
-    if (itemsRef.current.some(i => i.status === 'uploading' || i.status === 'reading')) return null;
+    if (preparing.current || removing.current.size || itemsRef.current.some(i => i.status === 'uploading' || i.status === 'reading')) return null;
     const pending = itemsRef.current.filter(i => !i.sent);
+    if (!pending.length) return [];
     if (pending.some(i => !i.attachment)) { setError('请重试或移除上传失败的附件'); return null; }
+    preparing.current = true;
     setIsReading(true); setError(null);
+    // Keep at most two model requests active. Stop scheduling on failure or reset.
     let success = true;
-    for (let index = 0; index < pending.length; index += 2) {
-      const results = await Promise.all(pending.slice(index, index + 2).map(item => read(item, generation)));
-      if (results.some(ok => !ok)) { success = false; break; }
-      if (generation !== epoch.current) return null;
+    let next = 0;
+    async function worker() {
+      while (success && generation === epoch.current && next < pending.length) {
+        if (!await read(pending[next++], generation)) success = false;
+      }
     }
+    await Promise.all([worker(), worker()]);
     if (generation !== epoch.current) return null;
+    preparing.current = false;
     setIsReading(false);
     if (!success) { setError('部分资料未读取成功，请重试或移除后发送'); return null; }
     const ready = itemsRef.current.filter(i => !i.sent && i.status === 'ready');
@@ -118,15 +129,25 @@ export function useSourceMaterials() {
   }, [read, update]);
   const retry = useCallback(async (key: string) => {
     const item = itemsRef.current.find(i => i.key === key);
-    if (!item || item.sent || item.status !== 'error') return;
-    if (item.attachment) await read(item, epoch.current);
-    else await upload(item, epoch.current);
-  }, [read, upload]);
+    if (!item || item.sent || item.status !== 'error' || preparing.current || removing.current.has(key)) return;
+    const generation = epoch.current;
+    if (item.attachment) await read(item, generation);
+    else {
+      // A failed first upload might not have established the session cookie yet.
+      patch(key, { status: 'uploading', error: undefined });
+      uploadQueue.current = uploadQueue.current.then(() => upload(item, generation));
+      await uploadQueue.current;
+    }
+  }, [patch, read, upload]);
   const remove = useCallback(async (key: string) => {
     const item = itemsRef.current.find(i => i.key === key);
-    if (!item || item.sent || ['reading', 'uploading'].includes(item.status)) return;
+    if (!item || item.sent || preparing.current || removing.current.has(key) || ['reading', 'uploading'].includes(item.status)) return;
     if (item.attachment) {
+      const generation = epoch.current;
+      removing.current.add(key);
       const response = await fetch(`/api/materials/${item.attachment.id}`, { method: 'DELETE' }).catch(() => null);
+      removing.current.delete(key);
+      if (generation !== epoch.current) return;
       if (!response?.ok) { setError('移除失败，请重试'); return; }
     }
     update(current => current.filter(i => i.key !== key)); setError(null);
@@ -134,6 +155,7 @@ export function useSourceMaterials() {
   const cancel = useCallback(() => { for (const request of requests.current) request.abort(); }, []);
   const reset = useCallback(() => {
     epoch.current++; cancel(); group.current = ''; sourceIds.current = [];
+    preparing.current = false; removing.current.clear();
     update(() => []); setError(null); setIsReading(false);
   }, [cancel, update]);
   useEffect(() => () => { epoch.current++; cancel(); }, [cancel]);

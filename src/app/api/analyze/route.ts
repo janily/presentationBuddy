@@ -1,3 +1,4 @@
+import { studioStream } from "./studio-stream";
 import { resolveMaterials, bindMaterialRun, verifyMaterialRun } from "@/src/services/materials/store";
 import { materialOwner, materialError } from "@/src/services/materials/http";
 import { mastra } from "@/src/mastra";
@@ -67,8 +68,7 @@ function streamErrorMessage(error: unknown) {
 
   const logContext = {
     code: classification.code,
-    message: getErrorMessage(error),
-    error,
+    errorName: error instanceof Error ? error.name : "Unknown",
   };
   if (isCancellationError(error)) {
     console.warn("Presentation workflow stream cancelled by the client:", logContext);
@@ -113,9 +113,47 @@ function classifyProcessingError(error: unknown) {
   };
 }
 
+function workflowResponse(
+  request: NextRequest,
+  run: { runId: string; cancel: () => Promise<unknown> },
+  fullStream: unknown,
+  resume = false,
+) {
+  return createUIMessageStreamResponse({
+    headers: { "Cache-Control": "private, no-store, no-transform", "X-Accel-Buffering": "no" },
+    stream: createUIMessageStream({
+      execute: async ({ writer }) => {
+        const reader = studioStream(toAISdkFormat(fullStream as never, { from: "workflow" })).getReader();
+        // Leave enough headroom to return a clear error before maxDuration.
+        const deadline = process.env.VERCEL === "1" ? AbortSignal.timeout(285_000) : null;
+        const signal = deadline ? AbortSignal.any([request.signal, deadline]) : request.signal;
+        const cancel = () => {
+          void run.cancel().catch(() => console.warn("workflow.cancel_failed"));
+          void reader.cancel().catch(() => {});
+        };
+        signal.addEventListener("abort", cancel, { once: true });
+        try {
+          if (signal.aborted) { cancel(); return; }
+          if (!resume) writer.write({ type: "data-workflowRunId", data: run.runId });
+          while (!signal.aborted) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            writer.write(chunk.value);
+          }
+          if (deadline?.aborted) writer.write({ type: "error", errorText: "生成超时，请减少页数或稍后重试。" });
+        } finally {
+          signal.removeEventListener("abort", cancel);
+          reader.releaseLock();
+        }
+      },
+      onError: streamErrorMessage,
+    }),
+  });
+}
+
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
+    const body = await request.json().catch(() => null);
     const validation = validatePresentationWorkflowRequest(body);
 
     if (!validation.success) {
@@ -153,7 +191,7 @@ export async function POST(request: NextRequest) {
         }, { status: 409 });
       }
 
-      const hasNewSources = validation.data.presentationBrief.sourceIds?.some(id => !currentArtifact?.brief.sourceIds?.includes(id));
+      const hasNewSources = validation.data.presentationBrief.sourceIds?.some(id => !currentArtifact?.sourceIds?.includes(id));
       const plan = buildRevisionWorkflowPlan(hasNewSources
         ? { ...validation.data, revision: { ...revision, requiresOutlineReview: true } }
         : validation.data);
@@ -166,13 +204,6 @@ export async function POST(request: NextRequest) {
       const run = await workflow.createRunAsync();
       await bindMaterialRun(run.runId, materialOwner(request), plan.inputData.sourceIds ?? []);
       const stream = run.stream({ inputData: plan.inputData } as never);
-
-      request.signal.addEventListener("abort", () => {
-        console.info("Presentation revision workflow cancellation requested by client abort", {
-          workflowRunId: run.runId,
-        });
-        void run.cancel();
-      }, { once: true });
 
       const proposalExecutionStartedAt = artifact.proposalId
         ? getAgentProposal(artifact.proposalId)?.executionStartedAt
@@ -192,18 +223,7 @@ export async function POST(request: NextRequest) {
         proposalConfirmToWorkflowStartMs,
       });
 
-      return createUIMessageStreamResponse({
-        stream: createUIMessageStream({
-          execute: ({ writer }) => {
-            writer.write({
-              type: "data-workflowRunId",
-              data: run.runId,
-            });
-            writer.merge(toAISdkFormat(stream.fullStream as never, { from: "workflow" }));
-          },
-          onError: streamErrorMessage,
-        }),
-      });
+      return workflowResponse(request, run, stream.fullStream);
     }
 
     if (validation.action === "resume") {
@@ -215,25 +235,19 @@ export async function POST(request: NextRequest) {
         slideCount: approvedOutline.slides.length,
       });
 
-      let stream;
       try {
         const run = await workflow.createRunAsync({ runId: workflowRunId });
-        stream = run.resumeStream({
+        const stream = run.resumeStream({
           step: "presentation-outline-suggestion-step",
           resumeData: {
             approvedOutline,
           } as never,
         });
-        request.signal.addEventListener("abort", () => {
-          console.info("Presentation workflow resume cancellation requested by client abort", {
-            workflowRunId,
-          });
-          void run.cancel();
-        }, { once: true });
+        return workflowResponse(request, run, stream.fullStream, true);
       } catch (error) {
         console.error("Presentation workflow resume failed:", {
           workflowRunId,
-          error,
+          errorName: error instanceof Error ? error.name : "Unknown",
         });
 
         return serverErrorResponse(
@@ -242,28 +256,13 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      return createUIMessageStreamResponse({
-        stream: createUIMessageStream({
-          execute: ({ writer }) => {
-            writer.merge(toAISdkFormat(stream.fullStream as never, {
-              from: "workflow",
-            }));
-          },
-          onError: streamErrorMessage,
-        }),
-      });
     }
 
-    const { topic, audience, pageCount, style, requirements } =
-      validation.data;
+    const { pageCount } = validation.data;
     const workflow = mastra.getWorkflow("presentationGenerationWorkflow");
 
     console.log("Received presentation generation request:", {
-      topic,
-      audience,
       pageCount,
-      style,
-      requirements,
     });
 
     type PresentationWorkflowRun = Awaited<ReturnType<typeof workflow.createRunAsync>>;
@@ -277,19 +276,12 @@ export async function POST(request: NextRequest) {
         // cannot silently disappear between the HTTP boundary and the workflow.
         inputData: validation.data,
       });
-      request.signal.addEventListener("abort", () => {
-        console.info("Presentation generation workflow cancellation requested by client abort", {
-          workflowRunId: run.runId,
-        });
-        void run.cancel();
-      }, { once: true });
     } catch (error) {
       const classification = classifyProcessingError(error);
 
       console.error("Presentation workflow start failed:", {
         code: classification.code,
-        topic,
-        error,
+        errorName: error instanceof Error ? error.name : "Unknown",
       });
 
       return serverErrorResponse(
@@ -300,27 +292,13 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    return createUIMessageStreamResponse({
-      stream: createUIMessageStream({
-        execute: ({ writer }) => {
-          writer.write({
-            type: "data-workflowRunId",
-            data: run.runId,
-          });
-          writer.merge(toAISdkFormat(stream.fullStream as never, {
-            from: "workflow",
-          }));
-        },
-        onError: streamErrorMessage,
-      }),
-    });
+    return workflowResponse(request, run, stream.fullStream);
   } catch (error) {
     const classification = classifyProcessingError(error);
 
     console.error("Presentation generation request failed:", {
       code: classification.code,
-      message: getErrorMessage(error),
-      error,
+      errorName: error instanceof Error ? error.name : "Unknown",
     });
 
     return serverErrorResponse(classification.code, classification.message);

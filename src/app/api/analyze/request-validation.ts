@@ -29,7 +29,7 @@ function normalizeAgentRequestToPresentationInput(request: z.infer<typeof agentR
     ...defaultAgentRequestPresentationInput,
     ...context,
     topic: context.topic?.trim() || request.message,
-    requirements: [context.requirements, request.message].filter(Boolean).join("\n\n"),
+    requirements: Array.from(new Set([context.requirements?.trim(), request.message].filter(Boolean))).join("\n\n"),
   };
 }
 

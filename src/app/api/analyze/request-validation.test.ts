@@ -271,3 +271,10 @@ describe("analyze request validation", () => {
     }
   });
 });
+
+it("does not repeat requirements when sent as both the message and agent context", () => {
+  const result = validatePresentationWorkflowRequest({
+    agentRequest: { message: "Use the supplied figures", context: { requirements: "Use the supplied figures " } },
+  });
+  expect(result).toMatchObject({ success: true, data: { requirements: "Use the supplied figures" } });
+});

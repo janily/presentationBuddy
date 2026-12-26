@@ -1,4 +1,8 @@
+import { deckElements } from "./deck-elements";
 import type { FrontendSlidesStyleSpec } from "./style-schema";
+
+// Only these controlled diagnostics may be included in a regeneration prompt.
+export class FrontendSlidesValidationError extends Error {}
 
 export function stripHtmlCodeFence(html: string) {
   return html
@@ -11,7 +15,7 @@ export function stripHtmlCodeFence(html: string) {
 export function extractHtmlFromAgentResult(result: string) {
   const content = result.trim();
   if (!content) {
-    throw new Error("frontend-slides agent returned empty output (stream may have been aborted or truncated)");
+    throw new FrontendSlidesValidationError("frontend-slides agent returned empty output (stream may have been aborted or truncated)");
   }
 
   const fencedMatch = content.match(/```(?:html)?\s*([\s\S]*?)```/i);
@@ -24,13 +28,21 @@ export function extractHtmlFromAgentResult(result: string) {
     return htmlMatch[0].trim();
   }
 
-  throw new Error("Failed to extract HTML from frontend-slides agent result");
+  throw new FrontendSlidesValidationError("Failed to extract HTML from frontend-slides agent result");
 }
 
-function countExactClassToken(html: string, token: string) {
-  return [...html.matchAll(/(?:^|[\s<])class\s*=\s*(["'])(.*?)\1/gi)]
-    .filter((match) => match[2].split(/\s+/).includes(token))
-    .length;
+function inspectDeck(html: string) {
+  let sections = 0;
+  let slides = 0;
+  let viewport = false;
+  let stage: string | undefined;
+  for (const { name, classes, tag } of deckElements(html)) {
+    if (name === "section") sections++;
+    if (classes.includes("slide")) slides++;
+    if (classes.includes("deck-viewport")) viewport = true;
+    if (classes.includes("deck-stage")) stage ??= tag;
+  }
+  return { count: slides || sections, slides, viewport, stage };
 }
 
 function escapeRegExp(value: string) {
@@ -41,9 +53,9 @@ function getStyleSheets(html: string) {
   const styleBlocks = [...html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)]
     .map((match) => match[1])
     .join("\n");
-  const inlineStyles = [...html.matchAll(/\bstyle\s*=\s*(["'])(.*?)\1/gi)]
-    .map((match) => match[2])
-    .join(";\n");
+  const inlineStyles = [...html.matchAll(/\sstyle\s*=\s*(["'])(.*?)\1/gi)]
+    .map((match) => `${match[2]};`)
+    .join("\n");
   const presentationAttributes = [...html.matchAll(/\b(fill|stroke|stop-color|color|font-family)\s*=\s*(["'])(.*?)\2/gi)]
     .map((match) => `${match[1]}: ${match[3]};`)
     .join("\n");
@@ -52,15 +64,6 @@ function getStyleSheets(html: string) {
     .filter(Boolean)
     .join("\n")
     .replace(/\/\*[\s\S]*?\*\//g, "");
-}
-
-function deckStageHasStyleIdentity(html: string, styleId: string) {
-  return [...html.matchAll(/<[^>]+>/g)].some((match) => {
-    const tag = match[0];
-    const classValue = tag.match(/\bclass\s*=\s*(["'])(.*?)\1/i)?.[2] ?? "";
-    const styleValue = tag.match(/\bdata-presentation-style\s*=\s*(["'])(.*?)\1/i)?.[2];
-    return classValue.split(/\s+/).includes("deck-stage") && styleValue === styleId;
-  });
 }
 
 function cssDeclaresToken(css: string, property: string, value: string) {
@@ -73,21 +76,38 @@ function cssDeclaresToken(css: string, property: string, value: string) {
   ).test(css);
 }
 
-function cssUsesVariable(css: string, property: string) {
-  return new RegExp(`var\\(\\s*${escapeRegExp(property)}(?=\\s*[,\\)])`, "i").test(css);
+// Index each declaration once. Starting at normal CSS properties, walk only
+// aliases that can feed a rendered style. A Set terminates cycles and avoids
+// enumerating every possible path through shared custom properties.
+function getRenderedStyleValues(css: string) {
+  const variables = new Map<string, string[]>();
+  const referenced = new Set<string>();
+  const values: string[] = [];
+  const visit = (value: string) => {
+    values.push(value);
+    for (const ref of value.matchAll(/var\(\s*(--[-\w]+)\s*[,)]/gi)) {
+      referenced.add(ref[1]);
+    }
+  };
+
+  for (const [, property, value] of css.matchAll(/(?:^|[;{])\s*([-\w]+)\s*:\s*([^;{}]*)(?=[;}])/gm)) {
+    if (!property.startsWith("--")) {
+      visit(value);
+    } else {
+      const definitions = variables.get(property);
+      if (definitions) definitions.push(value);
+      else variables.set(property, [value]);
+    }
+  }
+
+  // Set iteration includes references discovered along the way.
+  for (const property of referenced) {
+    variables.get(property)?.forEach(visit);
+  }
+  return values;
 }
 
-type CssDeclaration = {
-  property: string;
-  value: string;
-};
-
-function getCssDeclarations(css: string): CssDeclaration[] {
-  return [...css.matchAll(/(?:^|[;{])\s*([-\w]+)\s*:\s*([^;{}]*?)(?=\s*(?:;|}))/gim)]
-    .map((match) => ({ property: match[1], value: match[2].trim() }));
-}
-
-function cssValueContainsToken(value: string, token: string) {
+function cssTokenPattern(token: string) {
   const normalizedToken = token.trim();
   const hexMatch = normalizedToken.match(/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i);
 
@@ -96,38 +116,11 @@ function cssValueContainsToken(value: string, token: string) {
     const [red, green, blue] = [redHex, greenHex, blueHex].map((channel) => Number.parseInt(channel, 16));
     const hexPattern = `${escapeRegExp(normalizedToken)}(?:[0-9a-f]{2})?(?![0-9a-f])`;
     const rgbPattern = `rgba?\\(\\s*${red}\\s*(?:,\\s*|\\s+)${green}\\s*(?:,\\s*|\\s+)${blue}(?:\\s*(?:,|/)\\s*[\\d.]+%?)?\\s*\\)`;
-    return new RegExp(`(?:${hexPattern}|${rgbPattern})`, "i").test(value);
+    return new RegExp(`(?:${hexPattern}|${rgbPattern})`, "i");
   }
 
   const escapedToken = escapeRegExp(normalizedToken);
-  return new RegExp(`(?:^|[^a-z0-9_-])["']?${escapedToken}["']?(?![a-z0-9_-])`, "i").test(value);
-}
-
-function declarationFeedsRenderedStyle(
-  declarations: CssDeclaration[],
-  property: string,
-  visited = new Set<string>(),
-): boolean {
-  if (visited.has(property)) return false;
-  visited.add(property);
-
-  return declarations.some((declaration) => {
-    if (!cssUsesVariable(declaration.value, property)) return false;
-    if (!declaration.property.startsWith("--")) return true;
-    return declarationFeedsRenderedStyle(declarations, declaration.property, new Set(visited));
-  });
-}
-
-function cssUsesEquivalentToken(css: string, token: string) {
-  const declarations = getCssDeclarations(css).filter(
-    (declaration) => !declaration.property.startsWith("--presentation-style-"),
-  );
-
-  return declarations.some((declaration) => {
-    if (!cssValueContainsToken(declaration.value, token)) return false;
-    if (!declaration.property.startsWith("--")) return true;
-    return declarationFeedsRenderedStyle(declarations, declaration.property);
-  });
+  return new RegExp(`(?:^|[^a-z0-9_-])["']?${escapedToken}["']?(?![a-z0-9_-])`, "i");
 }
 
 function getMissingStyleGrammar(css: string, styleSpec: FrontendSlidesStyleSpec) {
@@ -152,17 +145,16 @@ function getMissingStyleGrammar(css: string, styleSpec: FrontendSlidesStyleSpec)
 }
 
 export function countGeneratedSlides(html: string) {
-  const sectionCount = html.match(/<section(?:\s|>)/gi)?.length ?? 0;
-  const slideClassCount = countExactClassToken(html, "slide");
-
-  return slideClassCount || sectionCount;
+  return inspectDeck(html).count;
 }
 
 export function assertFrontendSlidesComplete(html: string, expectedSlideCount: number) {
-  const slideCount = countGeneratedSlides(html);
+  assertSlideCount(countGeneratedSlides(html), expectedSlideCount);
+}
 
+function assertSlideCount(slideCount: number, expectedSlideCount: number) {
   if (slideCount !== expectedSlideCount) {
-    throw new Error(`frontend-slides output contains ${slideCount} slide(s), expected exactly ${expectedSlideCount}`);
+    throw new FrontendSlidesValidationError(`frontend-slides output contains ${slideCount} slide(s), expected exactly ${expectedSlideCount}`);
   }
 }
 
@@ -171,7 +163,8 @@ export function assertFrontendSlidesDocument(
   expectedSlideCount: number,
   styleSpec?: FrontendSlidesStyleSpec,
 ) {
-  assertFrontendSlidesComplete(html, expectedSlideCount);
+  const deck = inspectDeck(html);
+  assertSlideCount(deck.count, expectedSlideCount);
 
   const checks = [
     {
@@ -179,12 +172,11 @@ export function assertFrontendSlidesDocument(
       message: "document is truncated or missing a closing html tag",
     },
     {
-      passed: /class=["'][^"']*\bdeck-viewport\b[^"']*["']/i.test(html)
-        && /class=["'][^"']*\bdeck-stage\b[^"']*["']/i.test(html),
+      passed: deck.viewport && deck.stage,
       message: "missing frontend-slides viewport or stage elements",
     },
     {
-      passed: countExactClassToken(html, "slide") > 0,
+      passed: deck.slides > 0,
       message: "missing frontend-slides .slide elements",
     },
     {
@@ -215,7 +207,7 @@ export function assertFrontendSlidesDocument(
 
   const failed = checks.find((check) => !check.passed);
   if (failed) {
-    throw new Error(`frontend-slides output failed validation: ${failed.message}`);
+    throw new FrontendSlidesValidationError(`frontend-slides output failed validation: ${failed.message}`);
   }
 
   if (styleSpec) {
@@ -226,17 +218,19 @@ export function assertFrontendSlidesDocument(
       ["--presentation-style-display-font", styleSpec.typography.display],
       ["--presentation-style-body-font", styleSpec.typography.body],
     ] as const;
+    const renderedValues = getRenderedStyleValues(css);
     const missingProperties = requiredProperties
       .filter(([property, value]) => {
         if (!cssDeclaresToken(css, property, value)) return true;
-        return !cssUsesVariable(css, property) && !cssUsesEquivalentToken(css, value);
+        const pattern = cssTokenPattern(value);
+        return !renderedValues.some((rendered) => pattern.test(rendered));
       })
       .map(([property]) => property);
     const missingStyleGrammar = getMissingStyleGrammar(css, styleSpec);
-    const hasStyleIdentity = deckStageHasStyleIdentity(html, styleSpec.id);
+    const hasStyleIdentity = deck.stage?.match(/\sdata-presentation-style\s*=\s*(["'])(.*?)\1/i)?.[2] === styleSpec.id;
 
     if (!hasStyleIdentity || missingProperties.length > 0 || missingStyleGrammar.length > 0) {
-      throw new Error(
+      throw new FrontendSlidesValidationError(
         `frontend-slides output failed selected style contract: ${[
           !hasStyleIdentity ? `missing deck style identity ${styleSpec.id}` : "",
           missingProperties.length > 0 ? `missing or unused ${missingProperties.join(", ")}` : "",

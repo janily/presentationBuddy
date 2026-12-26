@@ -194,3 +194,46 @@ describe("frontend-slides html validator", () => {
     expect(() => assertFrontendSlidesDocument(externalScriptHtml, 2)).toThrow("external script");
   });
 });
+
+describe("generated markup and style dependencies", () => {
+  const styled = (css: string) => ensureFrontendSlidesStyleContract(
+    validHtml.replace("<style>", `<style>
+      .deck-stage { background: var(--presentation-style-background); font-family: var(--presentation-style-body-font); }
+      h1 { font-family: var(--presentation-style-display-font); }
+      ${css}
+    `), studioStyle,
+  );
+
+  it("ignores sample markup inside comments, templates and controllers, and handles multiline classes", () => {
+    const sample = '<section class="slide">Sample</section>';
+    const html = validHtml
+      .replace('class="slide active"', 'class = "active\nslide"')
+      .replace('class="slide"', 'class=slide')
+      .replace('<script>', `<!-- ${sample} --><template>${sample}</template><script>const s = '${sample}';`);
+    expect(countGeneratedSlides(html)).toBe(2);
+    expect(() => assertFrontendSlidesDocument(html, 2)).not.toThrow();
+  });
+
+  it("requires the exact stage and viewport class tokens", () => {
+    const html = validHtml.replace('class="deck-stage"', 'data-class="deck-stage" class="deck-stage-shadow"');
+    expect(() => assertFrontendSlidesDocument(html, 2)).toThrow(/viewport or stage/);
+  });
+
+  it("follows shared variable aliases and equivalent color representations", () => {
+    const aliases = Array.from({ length: 50 }, (_, i) => `--ink${i + 1}:var(--ink${i});`).join("");
+    const html = styled(`:root { --ink0: rgb(245 210 0); ${aliases} }
+      .slide { color:var(--ink50); border:1px solid var(--ink40); }`);
+    expect(() => assertFrontendSlidesDocument(html, 2, studioStyle)).not.toThrow();
+  });
+
+  it("rejects tokens that only feed unused variables, including disconnected cycles", () => {
+    const html = styled(`:root { --unused:var(--presentation-style-accent); --x:var(--unused); }
+      .slide { --cycle1:var(--cycle2); --cycle2:var(--cycle1); color:var(--cycle1); }`);
+    expect(() => assertFrontendSlidesDocument(html, 2, studioStyle)).toThrow(/unused --presentation-style-accent/);
+  });
+
+  it("accepts a final inline style without a trailing semicolon", () => {
+    const html = styled("").replace(">One</section>", ' style="color:var(--presentation-style-accent)">One</section>');
+    expect(() => assertFrontendSlidesDocument(html, 2, studioStyle)).not.toThrow();
+  });
+});

@@ -80,3 +80,6 @@ export type AgentChatDataParts = {
 
 export type AgentChatUIMessage = UIMessage<unknown, AgentChatDataParts>;
 export type AgentChatUIChunk = InferUIMessageChunk<AgentChatUIMessage>;
+
+// Keep the HTTP payload and the server's conversation window in sync.
+export const MAX_HISTORY_MESSAGES = 20;

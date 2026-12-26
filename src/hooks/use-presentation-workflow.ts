@@ -34,7 +34,7 @@ const getWorkflowSteps = (workflowData: unknown) => {
 export const usePresentationWorkflow = () => {
   const [approvalError, setApprovalError] = useState<string | null>(null);
   const { sendMessage, messages, setMessages, status, error, clearError, stop } = useChat<MyUIMessage>({
-    transport: new DefaultChatTransport({
+    transport: new DefaultChatTransport<MyUIMessage>({
       api: "/api/analyze",
       prepareSendMessagesRequest: ({ messages }) => {
         const lastMessage = messages[messages.length - 1];
@@ -92,28 +92,20 @@ export const usePresentationWorkflow = () => {
           },
         };
       },
-    }) as never,
+    }),
   });
 
-  const outlineStep = useMemo(() => {
-    return messages
-      .flatMap((m) => m.parts)
-      .findLast((item) => item.type === "data-presentationOutline");
+  // An outline and its resume belong to one run. A new request clears
+  // previous snapshots so a stale suspension cannot approve another run.
+  const { outlineStep, htmlGenerationStep, lastWorkflowPart, lastWorkflowRunIdPart } = useMemo(() => {
+    const parts = messages.flatMap((message) => message.parts);
+    return {
+      outlineStep: parts.findLast((part) => part.type === "data-presentationOutline"),
+      htmlGenerationStep: parts.findLast((part) => part.type === "data-presentationHtml"),
+      lastWorkflowPart: parts.findLast((part) => part.type === "data-workflow"),
+      lastWorkflowRunIdPart: parts.findLast((part) => part.type === "data-workflowRunId"),
+    };
   }, [messages]);
-
-  const htmlGenerationStep = useMemo(() => {
-    return messages
-      .flatMap((m) => m.parts)
-      .findLast((item) => item.type === "data-presentationHtml");
-  }, [messages]);
-
-  const lastWorkflowPart = messages
-    .flatMap((m) => m.parts)
-    .findLast((p) => p.type === "data-workflow");
-
-  const lastWorkflowRunIdPart = messages
-    .flatMap((m) => m.parts)
-    .findLast((p) => p.type === "data-workflowRunId");
 
   const workflowFailure = useMemo(
     () => getWorkflowFailureInfo(lastWorkflowPart?.data),
@@ -130,6 +122,7 @@ export const usePresentationWorkflow = () => {
   const sendPresentationBrief = (brief: PresentationBriefData) => {
     setApprovalError(null);
     clearError();
+    setMessages([]);
     sendMessage({
       role: "user",
       parts: [
@@ -147,6 +140,7 @@ export const usePresentationWorkflow = () => {
 
     setApprovalError(null);
     clearError();
+    setMessages([]);
     sendMessage({
       role: "user",
       parts: [
@@ -164,6 +158,7 @@ export const usePresentationWorkflow = () => {
   const sendRevision = (revisionRequest: PresentationRevisionRequestData) => {
     setApprovalError(null);
     clearError();
+    setMessages([]);
     sendMessage({
       role: "user",
       parts: [
@@ -204,7 +199,7 @@ export const usePresentationWorkflow = () => {
 
   const approveOutline = useCallback((approvedOutline: PresentationOutlineData) => {
     if (!activeRunId) {
-      setApprovalError("Workflow run ID is missing. Please regenerate the outline before creating the HTML presentation.");
+      setApprovalError("工作流已失效，请重新生成大纲。");
       return;
     }
 

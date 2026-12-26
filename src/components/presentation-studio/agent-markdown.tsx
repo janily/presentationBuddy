@@ -1,12 +1,15 @@
+import { memo } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
-export default function AgentMarkdown({ children }: { children: string }) {
+function AgentMarkdown({ children }: { children: string }) {
   return (
     <div className="min-w-0 overflow-x-auto break-words">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
+          // Model output must not trigger background requests to arbitrary hosts.
+          img: ({ alt }) => alt ? <span>{alt}</span> : null,
           p: ({ children: content }) => <p className="my-2 first:mt-0 last:mb-0">{content}</p>,
           strong: ({ children: content }) => <strong className="font-semibold text-[var(--text-primary)]">{content}</strong>,
           em: ({ children: content }) => <em className="italic">{content}</em>,
@@ -44,3 +47,5 @@ export default function AgentMarkdown({ children }: { children: string }) {
     </div>
   );
 }
+
+export default memo(AgentMarkdown);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { emptyOutline, formatSlideNotes, getCompleteOutline, toApprovedOutline, toSlideItem, toStreamingSlideItem } from "./presentation-outline-utils";
+import { moveSlide, emptyOutline, formatSlideNotes, getCompleteOutline, toApprovedOutline, toSlideItem, toStreamingSlideItem } from "./presentation-outline-utils";
 import type { PresentationOutlineData } from "@/src/types/presentation-workflow";
 
 describe("presentation outline utilities", () => {
@@ -110,4 +110,20 @@ describe("presentation outline utilities", () => {
       },
     ]);
   });
+});
+
+it("applies edits and reorders retained slides without reintroducing cleared model text", () => {
+  const brief = { topic: "Test", audience: "Team", style: "Paper", slideCount: 4, requirements: "" };
+  const slides = [1, 2, 3, 4].map(pageNumber => ({
+    pageNumber, title: String(pageNumber), purpose: "Original", keyPoints: ["Original"], designSuggestion: "Paper",
+  }));
+  const items = slides.map(toSlideItem);
+  items[0] = { ...items[0], title: " Introduction ", purpose: "", keyPoints: [" ", "New text "] };
+  items[3].selected = false;
+  const moved = moveSlide(items, 2, -1);
+  expect(moveSlide(moved, 0, -1)).toBe(moved);
+  expect(items[1].title).toBe("2");
+  const result = toApprovedOutline({ ...emptyOutline(brief), slides }, moved);
+  expect(result.slides.map(s => [s.title, s.pageNumber])).toEqual([["Introduction", 1], ["3", 2], ["2", 3]]);
+  expect(result.slides[0]).toMatchObject({ purpose: "", keyPoints: ["New text"] });
 });

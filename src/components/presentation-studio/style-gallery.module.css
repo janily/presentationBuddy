@@ -1,0 +1,92 @@
+.strip {
+  scrollbar-width: none;
+}
+
+.strip::-webkit-scrollbar {
+  display: none;
+}
+
+/* Keep touch snapping on the covers, but let the thumb travel continuously. */
+.strip:has(+ .rail:active) {
+  scroll-snap-type: none;
+}
+
+.rail {
+  --track: rgb(74 54 39 / 12%);
+  --thumb: color-mix(in srgb, var(--accent-terracotta) 80%, var(--bg-primary));
+  --inset: 10px;
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 24px;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  touch-action: pan-y;
+  cursor: pointer;
+}
+
+.rail:disabled {
+  visibility: hidden;
+}
+
+.rail:is(:hover, :focus-visible, :active) {
+  --thumb: var(--accent-terracotta);
+  --inset: 9px;
+}
+
+.rail:focus-visible {
+  outline: 1px solid var(--accent-terracotta);
+  outline-offset: 0;
+}
+
+.rail:active {
+  cursor: grabbing;
+}
+
+.rail::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 99px;
+  background: var(--track);
+}
+
+.rail::-moz-range-track {
+  height: 4px;
+  border-radius: 99px;
+  background: var(--track);
+}
+
+/* Clip only the paint so the full 24px height is available for dragging. */
+.rail::-webkit-slider-thumb {
+  appearance: none;
+  width: var(--thumb-width, 12%);
+  height: 24px;
+  margin-top: -10px;
+  background: var(--thumb);
+  clip-path: inset(var(--inset) 0 round 99px);
+  transition: background-color 150ms ease, clip-path 150ms ease;
+}
+
+.rail::-moz-range-thumb {
+  width: var(--thumb-width, 12%);
+  height: 24px;
+  border: none;
+  border-radius: 0;
+  background: var(--thumb);
+  clip-path: inset(var(--inset) 0 round 99px);
+  transition: background-color 150ms ease, clip-path 150ms ease;
+}
+
+@media (forced-colors: active) {
+  .rail {
+    forced-color-adjust: none;
+    --track: ButtonBorder;
+    --thumb: Highlight;
+  }
+
+  .rail:focus-visible {
+    outline-color: Highlight;
+  }
+}

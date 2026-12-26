@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { appendCompletionMessage, type AgentMessage } from "./agent-message-model";
+import { recentTextHistory, appendCompletionMessage, type AgentMessage } from "./agent-message-model";
 
 describe("agent message model", () => {
   it("adds one durable completion message per artifact", () => {
@@ -40,4 +40,19 @@ describe("agent message model", () => {
       "user-2",
     ]);
   });
+});
+
+it("keeps the latest 20 completed turns in order without errors, internal fields or cards", () => {
+  const history: AgentMessage[] = Array.from({ length: 300 }, (_, i) => ({
+    id: String(i), role: i % 2 ? "assistant" : "user", content: String(i), reasoningSummary: "private",
+  }));
+  history.push(
+    { id: "x", role: "assistant", content: "partial", isStreaming: true },
+    { id: "y", role: "assistant", content: "error", streamState: "error" },
+    { id: "z", role: "system", kind: "complete", slideCount: 3 },
+  );
+  const turns = recentTextHistory(history);
+  expect(turns).toHaveLength(20);
+  expect(turns[0]).toEqual({ role: "user", content: "280" });
+  expect(turns.at(-1)).toEqual({ role: "assistant", content: "299" });
 });

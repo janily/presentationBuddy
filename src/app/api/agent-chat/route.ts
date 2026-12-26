@@ -1,3 +1,5 @@
+import { MAX_HISTORY_MESSAGES } from "@/src/types/agent-chat";
+import { hasPresentationArtifactVersionConflict } from "@/src/services/presentation-artifacts/artifact-store";
 import { resolveMaterials } from "@/src/services/materials/store";
 import { materialOwner, materialError } from "@/src/services/materials/http";
 import { usesJsonPromptInjection } from "@/src/utils/model-provider";
@@ -30,6 +32,12 @@ const chatMessageSchema = z.object({
   content: z.string().trim().min(1),
 });
 
+const confirmProposalSchema = z.object({
+  confirmProposalId: z.string().trim().min(1),
+  deckId: z.string().trim().min(1),
+  version: z.number().int().positive(),
+}).strict();
+
 const agentChatRequestSchema = z.object({
   sourceIds: z.array(z.string().uuid()).max(5).optional(),
   messages: z.array(chatMessageSchema).min(1),
@@ -54,8 +62,6 @@ export function buildFailedGenerationSystemContext(
   return `A previous presentation generation attempt failed and is no longer running. Do not tell the user that generation is still in progress. Treat the latest message as a new instruction for the retained draft. If the user requests a different visual style, set nextAction to "discover-styles" and populate brief from the retained draft so the UI can render style previews.${draftBrief ? `\n\nRetained draft brief:\n${JSON.stringify(draftBrief)}` : ""}`;
 }
 
-// Keep the request bounded; the agent only needs recent turns to stay coherent.
-const MAX_HISTORY_MESSAGES = 20;
 const AGENT_CHAT_TOTAL_TIMEOUT_MS = 90_000;
 const AGENT_CHAT_VERY_SLOW_STATUS_MS = 8_000;
 
@@ -134,7 +140,8 @@ function createRequestDeadline(parentSignal: AbortSignal) {
     controller.abort();
   }, AGENT_CHAT_TOTAL_TIMEOUT_MS);
 
-  parentSignal.addEventListener("abort", forwardAbort, { once: true });
+  if (parentSignal.aborted) forwardAbort();
+  else parentSignal.addEventListener("abort", forwardAbort, { once: true });
 
   return {
     signal: controller.signal,
@@ -187,10 +194,10 @@ export function resolveProposalExecution(
   });
 
   const storedProposal = pendingProposalId ? getAgentProposal(pendingProposalId) : null;
-  if (!pendingProposalId || !deckContext || !storedProposal) {
+  if (!pendingProposalId || !deckContext || !storedProposal || storedProposal.deckId !== deckContext.deckId) {
     return invalid(
       "刚才的待执行方案已失效，请基于当前版本重新整理后再执行。",
-      storedProposal,
+      null,
       "invalid-or-missing",
     );
   }
@@ -210,7 +217,7 @@ export function resolveProposalExecution(
 
   if (
     storedProposal.status !== "pending"
-    || storedProposal.deckId !== deckContext.deckId
+    || hasPresentationArtifactVersionConflict(deckContext.deckId, deckContext.version)
     || storedProposal.baseVersion !== deckContext.version
   ) {
     return invalid(
@@ -306,8 +313,8 @@ function createAgentChatStreamResponse(
       }
     },
     onError: (error) => {
-      console.error("agent-chat UI stream failed:", error);
-      return error instanceof Error ? error.message : "Unknown error";
+      console.error("agent_chat.stream_failed", { name: error instanceof Error ? error.name : "Unknown" });
+      return "对话连接中断，请重试。";
     },
   });
 
@@ -386,7 +393,7 @@ async function generateBriefDecision(
     if (abortSignal.aborted) throw streamError;
     console.warn("agent_chat.structured_stream_failed; falling back to JSON text:", {
       operationId,
-      message: streamError instanceof Error ? streamError.message : String(streamError),
+      name: streamError instanceof Error ? streamError.name : "Unknown",
     });
     return generateBriefDecisionFallback(conversationAgent, history, emit, abortSignal, operationId);
   }
@@ -411,7 +418,7 @@ async function generateBriefDecision(
     if (abortSignal.aborted) throw objectError;
     console.warn("agent_chat.structured_object_failed; falling back to JSON text:", {
       operationId,
-      message: objectError instanceof Error ? objectError.message : String(objectError),
+      name: objectError instanceof Error ? objectError.name : "Unknown",
     });
     return generateBriefDecisionFallback(conversationAgent, history, emit, abortSignal, operationId);
   }
@@ -460,6 +467,19 @@ async function generateBriefDecisionFallback(
 export async function POST(request: Request) {
   const requestStartedAt = Date.now();
   const body = await request.json().catch(() => null);
+  // Clicking the card already supplies explicit intent. Never infer that
+  // intent from typed text here, and always validate the stored proposal.
+  if (body && typeof body === "object" && "confirmProposalId" in body) {
+    const confirmed = confirmProposalSchema.safeParse(body);
+    if (!confirmed.success) return NextResponse.json({ error: "Invalid confirmation" }, { status: 400 });
+    const operationId = crypto.randomUUID();
+    return createAgentChatStreamResponse(operationId, async (emit) => {
+      if (request.signal.aborted) return;
+      const { confirmProposalId, deckId, version } = confirmed.data;
+      const { payload } = resolveProposalExecution(confirmProposalId, { deckId, version }, operationId);
+      emit({ type: "decision", payload });
+    });
+  }
   const validation = agentChatRequestSchema.safeParse(body);
 
   if (!validation.success) {
@@ -559,6 +579,7 @@ export async function POST(request: Request) {
       });
       console.log("agent_chat.provider_call_started", { operationId });
 
+      deadline.signal.throwIfAborted();
       const generatedDecision = await generateBriefDecision(
         conversationAgent,
         history,
@@ -568,6 +589,7 @@ export async function POST(request: Request) {
         operationId,
       );
 
+      deadline.signal.throwIfAborted();
       if (!generatedDecision?.reply) {
         throw new Error("Brief agent returned no structured decision");
       }
@@ -619,7 +641,7 @@ export async function POST(request: Request) {
 
       const basePayload: Omit<AgentChatResultPayload, "proposal" | "executeProposalId"> = shouldRequireInitialStyle
         ? {
-          reply: "内容方向已经确认。生成前先按 frontend-slides 为你准备一组真实标题页预览，请从中选择整套演示文稿的视觉系统。",
+          reply: "请先选一种视觉风格，再点击「生成大纲」。",
           readyToGenerate: false,
           brief: decision.brief,
           nextAction: "discover-styles",
@@ -679,9 +701,8 @@ export async function POST(request: Request) {
         return;
       }
 
-      console.error("Presentation brief conversation failed:", error);
-      const message = error instanceof Error ? error.message : "Unknown error";
-      emit({ type: "error", error: `对话模型调用失败：${message}` });
+      console.error("agent_chat.model_failed", { operationId, name: error instanceof Error ? error.name : "Unknown" });
+      emit({ type: "error", error: "暂时无法获取回复，请检查模型配置或稍后重试。" });
     } finally {
       clearTimeout(verySlowStatusTimer);
       deadline.cleanup();

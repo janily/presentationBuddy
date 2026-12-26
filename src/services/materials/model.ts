@@ -13,17 +13,21 @@ export const materialAnalysisSchema = z.object({
 }).refine(value => JSON.stringify(value).length <= 60000, '资料过长，请拆分或缩减后上传');
 
 export async function validateMaterialFile(name: string, bytes: Buffer) {
+  return (await prepareMaterialFile(name, bytes)).mimeType;
+}
+
+export async function prepareMaterialFile(name: string, bytes: Buffer): Promise<{ mimeType: string; preview?: Buffer }> {
   if (!bytes.length || bytes.length > MAX_MATERIAL_BYTES) throw new Error('文件为空或超过 10 MiB');
   const ext = name.split('.').at(-1)?.toLowerCase();
   if (ext === 'md' || ext === 'markdown') {
     if (bytes.length > 1024 * 1024) throw new Error('Markdown 文件不能超过 1 MiB');
     const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     if (!decoded.trim() || decoded.includes('\0')) throw new Error('Markdown 必须包含有效的 UTF-8 文字');
-    return 'text/markdown';
+    return { mimeType: 'text/markdown' };
   }
   if (ext === 'pdf') {
-    if (!bytes.subarray(0, 8).toString('ascii').startsWith('%PDF-')) throw new Error('文件不是有效的 PDF');
-    return 'application/pdf';
+    if (!bytes.subarray(0, 5).equals(Buffer.from('%PDF-'))) throw new Error('文件不是有效的 PDF');
+    return { mimeType: 'application/pdf' };
   }
   const formats: Record<string, string> = { png: 'png', jpg: 'jpeg', jpeg: 'jpeg', webp: 'webp' };
   if (!ext || !formats[ext]) throw new Error('仅支持 Markdown、PDF、PNG、JPEG 和 WebP');
@@ -31,8 +35,11 @@ export async function validateMaterialFile(name: string, bytes: Buffer) {
     const image = sharp(bytes, { limitInputPixels: 40_000_000, failOn: 'error' });
     const info = await image.metadata();
     if (info.format !== formats[ext]) throw new Error('格式不一致');
-    await image.resize({ width: 16, height: 16, fit: 'inside' }).toBuffer();
-    return `image/${info.format}`;
+    // Full preview decoding also checks image integrity. Do it just once.
+    const preview = await image.rotate()
+      .resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true })
+      .webp({ quality: 85 }).toBuffer();
+    return { mimeType: `image/${info.format}`, preview };
   } catch { throw new Error('图片损坏、尺寸过大或内容与扩展名不一致'); }
 }
 
