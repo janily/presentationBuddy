@@ -177,9 +177,6 @@ export default function PresentationStudio() {
   const [selectedStyle, setSelectedStyle] = useState<FrontendSlidesStyleSpec | null>(null);
   const [styleDiscoveryBrief, setStyleDiscoveryBrief] = useState<AgentBriefData | null>(null);
   const [isDiscoveringStyles, setIsDiscoveringStyles] = useState(false);
-  const [shownStyleIds, setShownStyleIds] = useState<string[]>([]);
-  const [styleBatch, setStyleBatch] = useState(0);
-  const [remainingStyleCount, setRemainingStyleCount] = useState(0);
   const agentChatAbortRef = useRef<AbortController | null>(null);
   const agentReplyingRef = useRef(false);
   const [deckId, setDeckId] = useState(() => `deck-${makeId()}`);
@@ -347,10 +344,17 @@ export default function PresentationStudio() {
     return () => window.clearTimeout(timeout);
   }, [htmlGenerationStep?.data?.lastUpdatedAt, htmlGenerationStep?.data?.status, stop]);
 
+  const closeStyleLibrary = useCallback(() => {
+    styleRequest.current++;
+    setStylePreviews([]);
+    setIsDiscoveringStyles(false);
+  }, []);
+
   const beginRevision = useCallback((revision: RevisionSpec, proposal?: AgentActionProposal) => {
     const baselineOutline = activeArtifact?.outline ?? baseOutline;
     const baselineBrief = activeArtifact?.brief ?? brief;
     if (!baselineOutline || !baselineBrief || revision.requiresOutlineReview) return false;
+    closeStyleLibrary();
     const revisionOutline = revision.kind === "style"
       ? removeOutlineVisualDirections(baselineOutline)
       : baselineOutline;
@@ -392,10 +396,11 @@ export default function PresentationStudio() {
       artifact: operation,
     });
     return true;
-  }, [activeArtifact, deckId, activeHtmlGenerationStepData?.artifact?.deckId, activeHtmlGenerationStepData?.artifact?.version, baseOutline, brief, sendRevision, materialSourceIds]);
+  }, [closeStyleLibrary, activeArtifact, deckId, activeHtmlGenerationStepData?.artifact?.deckId, activeHtmlGenerationStepData?.artifact?.version, baseOutline, brief, sendRevision, materialSourceIds]);
 
   const beginStructureRevision = useCallback((proposal: AgentActionProposal) => {
     if (!activeArtifact) return false;
+    closeStyleLibrary();
 
     const operation: ArtifactOperation = {
       operationId: `operation-${makeId()}`,
@@ -447,7 +452,7 @@ export default function PresentationStudio() {
       artifact: operation,
     });
     return true;
-  }, [activeArtifact, sendRevision, materialSourceIds]);
+  }, [closeStyleLibrary, activeArtifact, sendRevision, materialSourceIds]);
 
   const executeProposal = useCallback((proposal: AgentActionProposal) => {
     const revision = buildRevisionFromProposal(proposal);
@@ -462,10 +467,8 @@ export default function PresentationStudio() {
   }, [beginRevision, beginStructureRevision]);
 
   const startGenerationFromBrief = useCallback((agentBrief: AgentBriefData, revisionMessage?: string) => {
-    styleRequest.current++;
+    closeStyleLibrary();
     setOutlineDraft(null);
-    setStylePreviews([]);
-    setIsDiscoveringStyles(false);
     const nextBrief: PresentationBrief = {
       sourceIds: [...materialSourceIds.current],
       topic: agentBrief.topic,
@@ -530,51 +533,24 @@ export default function PresentationStudio() {
     sendAgentRequest(nextBrief.requirements || nextBrief.topic, {
       ...toBriefData(nextBrief, operation),
     });
-  }, [activeArtifact, deckId, beginRevision, selectedStyle, sendAgentRequest, styleDiscoveryBrief, materialSourceIds]);
+  }, [closeStyleLibrary, activeArtifact, deckId, beginRevision, selectedStyle, sendAgentRequest, styleDiscoveryBrief, materialSourceIds]);
 
   const discoverStyles = useCallback(async (agentBrief: AgentBriefData, mode: "initial" | "more" = "initial") => {
-    setStyleDiscoveryBrief(agentBrief);
-    setSelectedStyle(null);
     const request = ++styleRequest.current;
     setIsDiscoveringStyles(true);
-    const catalog = await import("@/src/services/frontend-slides/style-catalog").catch(() => null);
+    const catalog = await import("./style-recommendations").catch(() => null);
     if (request !== styleRequest.current) return;
     setIsDiscoveringStyles(false);
     if (!catalog) {
-      setChatMessages(current => [...current, { id: makeId(), role: "assistant", content: "风格加载失败，请刷新后重试。" }]);
+      setChatMessages(current => [...current, { id: makeId(), role: "assistant", content: "风格加载失败，请重试。" }]);
       return;
     }
-    const { discoverFrontendSlideStyles, listFrontendSlideStyles } = catalog;
-    const excludedIds = mode === "more" ? shownStyleIds : [];
-    const previews = discoverFrontendSlideStyles({
-      topic: agentBrief.topic,
-      audience: agentBrief.audience,
-      purpose: agentBrief.purpose ?? "teaching-tutorial",
-      density: agentBrief.density ?? "speaker-led",
-    }, undefined, { excludeIds: excludedIds });
-    const nextShownIds = mode === "more"
-      ? [...new Set([...shownStyleIds, ...previews.map((preview) => preview.style.id)])]
-      : previews.map((preview) => preview.style.id);
-
-    setStylePreviews(previews);
-    setShownStyleIds(nextShownIds);
-    setStyleBatch(mode === "more" ? (current) => current + 1 : 1);
-    setRemainingStyleCount(Math.max(0, listFrontendSlideStyles().length - nextShownIds.length));
-  }, [shownStyleIds]);
-
-  const discoverMoreStyles = useCallback(() => {
-    if (!styleDiscoveryBrief || remainingStyleCount === 0) return;
-    discoverStyles(styleDiscoveryBrief, "more");
-  }, [discoverStyles, remainingStyleCount, styleDiscoveryBrief]);
-
-  const handleSelectStyle = useCallback((style: FrontendSlidesStyleSpec) => {
-    setSelectedStyle(style);
-    setChatMessages((current) => [
-      ...current,
-      { id: makeId(), role: "user", kind: "text", content: `选择风格：${style.name}` },
-      { id: makeId(), role: "assistant", kind: "text", content: `已选择「${style.name}」。点击「${activeArtifact ? "应用到当前文稿" : "生成大纲"}」即可继续。` },
-    ]);
-  }, [activeArtifact]);
+    if (activeArtifact && !stylePreviews.length) {
+      setSelectedStyle(activeArtifact.brief.styleSpec ?? null);
+    }
+    setStyleDiscoveryBrief(agentBrief);
+    setStylePreviews(catalog.recommendStyles(agentBrief, mode === "more" ? stylePreviews[0]?.style.id : undefined));
+  }, [activeArtifact, stylePreviews]);
 
   const sendToAgentChat = useCallback(async (
     history: AgentMessage[],
@@ -850,8 +826,8 @@ export default function PresentationStudio() {
       } else if (data.nextAction === "discover-styles" && data.brief) {
         await discoverStyles(data.brief);
       } else if (data.nextAction === "more-styles") {
-        const discoveryBrief = data.brief ?? styleDiscoveryBrief;
-        if (discoveryBrief) discoverStyles(discoveryBrief, "more");
+        const discoveryBrief = data.brief ?? styleDiscoveryBrief ?? (activeArtifact && toBriefData(activeArtifact.brief));
+        if (discoveryBrief) await discoverStyles(discoveryBrief, "more");
       }
     } catch (error) {
       if (abortController.signal.aborted) return;
@@ -891,16 +867,7 @@ export default function PresentationStudio() {
   const handleQuickAction = useCallback((command: AgentQuickCommand) => {
     if (phase === "generating" || agentReplyingRef.current || isAgentReplying) return;
     if (command === "change-style" && (activeArtifact?.brief ?? brief)) {
-      const source = activeArtifact?.brief ?? brief!;
-      void discoverStyles({
-        topic: source.topic,
-        audience: source.audience,
-        pageCount: source.slideCount,
-        style: source.style,
-        requirements: source.requirements,
-        purpose: source.purpose,
-        density: source.density,
-      });
+      void discoverStyles(toBriefData(activeArtifact?.brief ?? brief!));
       return;
     }
     const action = getQuickActionDefinition(command);
@@ -1039,16 +1006,14 @@ export default function PresentationStudio() {
     setPendingArtifact(null);
     setLastCancelledArtifact(null);
     setPendingProposal(null);
-    setStylePreviews([]);
+    closeStyleLibrary();
     setSelectedStyle(null);
     setStyleDiscoveryBrief(null);
-    setIsDiscoveringStyles(false);
     setDeckId(`deck-${makeId()}`);
-    styleRequest.current++;
     setOutlineDraft(null);
     setConfirmingProposalId(null);
     publishedArtifactKeyRef.current = null;
-  }, [resetWorkflow, resetMaterials]);
+  }, [closeStyleLibrary, resetWorkflow, resetMaterials]);
 
   useEffect(() => {
     return () => {
@@ -1179,7 +1144,7 @@ export default function PresentationStudio() {
     <PresentationWorkspace
       key={deckId}
       phase={phase}
-      choosingStyle={isDiscoveringStyles || stylePreviews.length > 0}
+      styleSession={isDiscoveringStyles ? "loading" : stylePreviews[0]?.style.id}
       onStartOver={handleStartOver}
       agentContent={agentContent}
       previewContent={
@@ -1193,17 +1158,19 @@ export default function PresentationStudio() {
           stylePreviews={stylePreviews}
           selectedStyleId={selectedStyle?.id}
           isDiscoveringStyles={isDiscoveringStyles}
-          styleBatch={styleBatch}
-          remainingStyleCount={remainingStyleCount}
-          onSelectStyle={handleSelectStyle}
-          onMoreStyles={discoverMoreStyles}
-          onPickExample={setSelectedStyle}
+          onPickStyle={setSelectedStyle}
           busy={busy}
-          revising={Boolean(activeArtifact)}
+          onDismissStyle={activeArtifact ? () => {
+            closeStyleLibrary();
+            setSelectedStyle(activeArtifact.brief.styleSpec ?? null);
+          } : undefined}
           onConfirmStyle={() => {
             if (!styleDiscoveryBrief || !selectedStyle || busy) return;
+            setChatMessages(current => [
+              ...current,
+              { id: makeId(), role: "user", kind: "text", content: `选择风格：${selectedStyle.name}` },
+            ]);
             if (activeArtifact) {
-              setStylePreviews([]);
               beginRevision(buildFullDeckStyleRevision(selectedStyle.name, selectedStyle));
             } else {
               startGenerationFromBrief(styleDiscoveryBrief);

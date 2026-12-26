@@ -4,9 +4,11 @@
 
 Presentation Buddy is a Next.js + Mastra application for turning a presentation brief into a browser-ready HTML slide deck. The main flow is:
 
-1. **Brief**: describe the audience and goal, choose a sample style or let the assistant recommend one, and optionally upload materials.
+1. **Brief**: describe the audience and goal, choose any of 47 styles or let the assistant recommend one, and optionally upload materials.
 2. **Outline review**: edit slide titles, messages and key points, reorder slides, or exclude and restore pages locally. The studio retains at least three slides. Confirm the outline to submit those changes.
 3. **HTML deck generation**: after approval, a generation agent creates a standalone HTML deck. Present it full-screen or download the original. Follow-up requests use the approved version. On phones, switch between the chat and preview tabs.
+
+Use **全部风格** on the home screen to browse the full collection. Click a cover to preview it and **选用** to choose it. You can search by name or keyword, filter by category and tone, and save favorites in this browser. After submitting a brief, the library puts three recommendations first and keeps every style available. Choose **换一种视觉风格** to change a finished deck and **返回文稿** to leave without applying a change.
 
 ## Local development
 

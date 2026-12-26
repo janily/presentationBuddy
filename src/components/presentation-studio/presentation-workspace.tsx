@@ -8,12 +8,13 @@ interface PresentationWorkspaceProps {
   previewContent: ReactNode;
   agentContent: ReactNode;
   phase: StudioPhase;
-  choosingStyle: boolean;
+  styleSession?: string;
   onStartOver: () => void;
 }
 
-export default function PresentationWorkspace({ previewContent, agentContent, phase, choosingStyle, onStartOver }: PresentationWorkspaceProps) {
-  const view = phase === "error" ? "error" : choosingStyle ? "styles" : phase;
+export default function PresentationWorkspace({ previewContent, agentContent, phase, styleSession, onStartOver }: PresentationWorkspaceProps) {
+  const choosingStyle = Boolean(styleSession);
+  const view = choosingStyle ? `styles-${styleSession}` : phase;
   const [tab, setTab] = useState<{ view: string; chat: boolean } | null>(null);
   if (tab && tab.view !== view) setTab(null);
   const showChat = tab?.view === view ? tab.chat : view === "briefing" || view === "error";
