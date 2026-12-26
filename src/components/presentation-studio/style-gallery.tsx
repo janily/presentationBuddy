@@ -1,12 +1,13 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Image from "next/image";
 import { ArrowLeft, ArrowRight, Check, LayoutGrid, LayoutTemplate } from "lucide-react";
 import type { FrontendSlidesStylePreview, FrontendSlidesStyleSpec } from "@/src/services/frontend-slides/style-schema";
 import { recommendationCount, styleCards, type StyleCard } from "./style-browser-data";
 import { FavoriteButton, StyleLibrary } from "./style-library";
 import { useStyleFavorites } from "./style-favorites";
+import styles from "./style-gallery.module.css";
 
 type GalleryProps = {
   selected?: string;
@@ -21,6 +22,57 @@ type GalleryProps = {
 
 const cardById = new Map(styleCards.map(card => [card.id, card]));
 const primary = "inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-accent-terracotta px-4 text-sm font-semibold text-white hover:bg-accent-terracotta-light disabled:opacity-50";
+
+function ThumbnailScrollbar({ strip }: { strip: RefObject<HTMLDivElement | null> }) {
+  const slider = useRef<HTMLInputElement>(null);
+
+  useLayoutEffect(() => {
+    const row = strip.current;
+    const rail = slider.current;
+    if (!row || !rail) return;
+
+    // The strip is the source of truth for touch, wheel and preview navigation.
+    // Update only the range control, without re-rendering the covers on scroll.
+    const sync = () => {
+      rail.valueAsNumber = row.scrollLeft;
+      rail.setAttribute("aria-valuetext", `${Math.round(100 * rail.valueAsNumber / (Number(rail.max) || 1))}%`);
+    };
+
+    const measure = () => {
+      const { clientWidth, scrollWidth } = row;
+      if (!clientWidth) return;
+      rail.max = String(scrollWidth - clientWidth);
+      rail.disabled = scrollWidth <= clientWidth;
+      const width = rail.clientWidth * clientWidth / scrollWidth;
+      rail.style.setProperty("--thumb-width", `${Math.max(36, width)}px`);
+      sync();
+    };
+
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(row);
+    row.addEventListener("scroll", sync, { passive: true });
+    return () => {
+      observer.disconnect();
+      row.removeEventListener("scroll", sync);
+    };
+  }, [strip]);
+
+  return (
+    <input ref={slider} type="range" min={0} defaultValue={0} aria-label="横向滚动风格缩略图"
+      className={styles.rail}
+      onInput={event => strip.current?.scrollTo({ left: event.currentTarget.valueAsNumber })}
+      onKeyDown={event => {
+        const row = strip.current;
+        if (!row || row.children.length < 2 || !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+        event.preventDefault();
+        const forward = event.key === "ArrowRight" || event.key === "ArrowUp";
+        const step = row.children[1].getBoundingClientRect().left - row.children[0].getBoundingClientRect().left;
+        row.scrollBy({ left: forward ? step : -step });
+      }}
+    />
+  );
+}
 
 export function StyleGallery({ selected, onPick, disabled, discovery }: GalleryProps) {
   const previews = discovery?.previews;
@@ -144,7 +196,7 @@ export function StyleGallery({ selected, onPick, disabled, discovery }: GalleryP
       )}
       {mode !== "library" && (
         <div className="studio-gallery min-h-0 flex-1 overflow-y-auto">
-          <div className="flex min-h-full flex-col justify-center px-4 py-4 @xl:px-[5%] @xl:py-6">
+          <div className="flex min-h-full flex-col justify-center px-4 pt-4 pb-1 @xl:px-[5%] @xl:pt-6 @xl:pb-2">
             <div className="mx-auto w-full max-w-[clamp(34rem,calc((100dvh-286px)*1.6),1080px)]">
               <div className="mb-4 flex items-center justify-between gap-2">
                 <h2 className="flex items-center gap-2 font-semibold"><LayoutTemplate className="size-[18px] text-accent-terracotta" />风格预览</h2>
@@ -196,7 +248,7 @@ export function StyleGallery({ selected, onPick, disabled, discovery }: GalleryP
                 </div>
               </div>
               <div ref={strip} role="group" aria-label="风格缩略图"
-                className="relative -mx-1 flex snap-x scroll-px-1 gap-3 overflow-x-auto overscroll-x-contain p-1 [scrollbar-width:thin]">
+                className={`${styles.strip} relative -mx-1 flex snap-x scroll-px-1 gap-3 overflow-x-auto overscroll-x-contain p-1`}>
                 {cards.map((card, i) => (
                   <button type="button" key={card.id} aria-label={`预览 ${card.name}`} aria-pressed={index === i} tabIndex={index === i ? 0 : -1} onClick={() => setIndex(i)}
                     className="relative w-[calc((100%-1.5rem)/3)] shrink-0 snap-start rounded-sm shadow-sm ring-accent-terracotta ring-offset-2 ring-offset-[#f0ede7] hover:ring-1 aria-pressed:ring-2 @md:w-[calc((100%-2.25rem)/4)] @2xl:w-[calc((100%-3.75rem)/6)]">
@@ -205,6 +257,7 @@ export function StyleGallery({ selected, onPick, disabled, discovery }: GalleryP
                   </button>
                 ))}
               </div>
+              <ThumbnailScrollbar strip={strip} />
             </div>
           </div>
         </div>

@@ -22,6 +22,7 @@ describe("style gallery", () => {
   it("offers the full library on the homepage and can open on the last selection", () => {
     const markup = renderToStaticMarkup(createElement(StyleGallery, { ...props, selected: "bold-template-pink-script" }));
     expect(markup).toContain("全部风格");
+    expect(markup).toMatch(/type="range"[^>]*aria-label="横向滚动风格缩略图"/);
     expect(markup).toContain("Pink Script — After Hours 封面示例");
     expect(markup).toContain("已选用");
     expect(markup.match(/aria-label="预览 /g)).toHaveLength(47);
